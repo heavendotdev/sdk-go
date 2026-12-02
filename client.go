@@ -140,7 +140,7 @@ func (c *Client) send(ctx context.Context, s call) (Reply, error) {
 		}
 		req.Header.Set("Authorization", "Bearer "+c.key)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "heaven-go/0.1")
+		req.Header.Set("User-Agent", userAgent)
 		if s.body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}

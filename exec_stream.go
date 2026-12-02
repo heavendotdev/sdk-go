@@ -76,7 +76,7 @@ func (c *Client) ExecStream(ctx context.Context, computer, command string, stdin
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Accept", "application/x-ndjson")
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("User-Agent", "heaven-go/0.1")
+	req.Header.Set("User-Agent", userAgent)
 	s := call{method: http.MethodPost, path: target.Path}
 	resp, err := c.http.Do(req)
 	if err != nil {

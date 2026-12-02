@@ -312,7 +312,7 @@ func (c *Client) fileRequest(ctx context.Context, method string, query url.Value
 	}
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "heaven-go/0.1")
+	req.Header.Set("User-Agent", userAgent)
 	return req, nil
 }
 

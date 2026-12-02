@@ -1,0 +1,35 @@
+# Publishes this SDK when main holds a version not yet tagged: the tag
+# vVERSION is the Go module's release, which the module proxy then serves.
+# Main is a copy of the SDK as heaven.dev runs it, which
+# Heaven pushes once production runs it; its tests passed before it merged.
+# Its source and this file are kept in Heaven's own repository: a change
+# made here is replaced by the next copy.
+name: publish
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write # the tag
+concurrency:
+  group: publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        run: echo "version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' version.go)" >> "$GITHUB_OUTPUT"
+      - name: Tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ -z "$(git ls-remote --tags origin "refs/tags/v$VERSION")" ]; then
+            git tag "v$VERSION"
+            git push origin "v$VERSION"
+          fi
+      - name: The module proxy
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: curl -sf "https://proxy.golang.org/github.com/heavendotdev/sdk-go/@v/v$VERSION.info"

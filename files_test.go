@@ -164,6 +164,18 @@ var binary = bytes.Repeat(func() []byte {
 // readOnce hides a reader's other methods, as a pipe or a socket has none.
 type readOnce struct{ io.Reader }
 
+// repeated reads b over and over.
+type repeated struct {
+	b []byte
+	i int
+}
+
+func (r *repeated) Read(p []byte) (int, error) {
+	n := copy(p, r.b[r.i:])
+	r.i = (r.i + n) % len(r.b)
+	return n, nil
+}
+
 func TestFilesRoundTrip(t *testing.T) {
 	l := newFileLobby(t)
 	ctx := context.Background()
@@ -267,7 +279,10 @@ func TestFilesUploadSentAgainOnlyWhenItCanBeReadAgain(t *testing.T) {
 
 	l.put("/srv/old", []byte("old"))
 	l.plan("cut_upload")
-	_, err = l.client.Upload(ctx, "my-site", "/srv/old", readOnce{bytes.NewReader(bytes.Repeat(binary, 40))}, heaven.UploadOptions{})
+	// Far more than a machine buffers between the client and the server (a
+	// loopback connection takes a few MiB, more on a busy machine), so the
+	// cut always comes before the end. Made as it is read: 75 MiB.
+	_, err = l.client.Upload(ctx, "my-site", "/srv/old", readOnce{io.LimitReader(&repeated{b: binary}, int64(len(binary))*1024)}, heaven.UploadOptions{})
 	if !errors.As(err, &api) || api.Kind != "unavailable" || !strings.Contains(api.Message, "so the file is unchanged") || l.requests() != 4 {
 		t.Fatalf("read once, cut short: %v after %d requests", err, l.requests())
 	}
