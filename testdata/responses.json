@@ -1,0 +1,352 @@
+{
+  "account/view": {
+    "version": 1,
+    "data": {
+      "user_id": "ee5d6ad6-52c0-4784-a208-2ab94978fea0",
+      "account_id": "3b1afaa9-93ee-4a03-ae85-b180e7db2813",
+      "name": null,
+      "email": "you@example.com",
+      "picture": null,
+      "ssh_keys": {
+        "keys": []
+      },
+      "api_keys": {
+        "api_keys": []
+      },
+      "invitations": [],
+      "billing": {
+        "notices": [],
+        "payments_off": true,
+        "renewal_micros": 0,
+        "purchases": [
+          {
+            "id": "cap-9ad521c5ea8c1355",
+            "plan": 1,
+            "model": "hourly",
+            "server": "h-bde39b6d-c792-4996-a7be-2d226c38a78b",
+            "amount_micros": 41096,
+            "pools": [
+              "web"
+            ]
+          }
+        ],
+        "balance_micros": 1009960000,
+        "paid_micros": 0,
+        "promo_micros": 1009958904,
+        "per_hour_micros": 41096,
+        "lasts_hours": 24576.601129063656,
+        "auto_topup_monthly_limit_cents": 50000,
+        "card_saved": false,
+        "entries": [
+          {
+            "at": "2026-11-16T12:00:00Z",
+            "kind": "credit",
+            "amount_micros": 1000000000
+          },
+          {
+            "at": "2026-11-16T12:00:00Z",
+            "kind": "hourly",
+            "amount_micros": -41096,
+            "pool": "cap-9ad521c5ea8c1355"
+          },
+          {
+            "at": "2026-11-16T12:00:00Z",
+            "kind": "credit",
+            "amount_micros": 10000000
+          }
+        ],
+        "can_manage": true,
+        "spend_alert_micros": null,
+        "spending_cap_micros": null,
+        "time_zone": "UTC",
+        "usage_emails": true
+      },
+      "addresses": {
+        "addresses": [],
+        "limit": 2
+      }
+    }
+  },
+  "command/view": {
+    "version": 1,
+    "data": {
+      "commands": [
+        {
+          "name": "help",
+          "description": "List management commands or read the syntax and fields for a named command. Name a group to list its commands.",
+          "usage": "help [COMMAND...]",
+          "fields": [
+            "command"
+          ],
+          "positionals": [
+            {
+              "name": "command",
+              "api": "command",
+              "type": "string",
+              "optional": true,
+              "repeated": true,
+              "help": "Command or group to describe, such as `create` or `pool`. Omit to list commands."
+            }
+          ],
+          "retry": "read",
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "summary": {
+            "command": "help [COMMAND...]",
+            "summary": "List management commands or read the syntax and fields for a named command."
+          },
+          "field_help": [
+            {
+              "field": "[COMMAND...]",
+              "help": "Command or group to describe, such as `create` or `pool`. Omit to list commands."
+            }
+          ],
+          "restricted": false,
+          "grantable": true
+        },
+        {
+          "name": "account view",
+          "description": "Read your sign-in identity and account details. The response includes the keys, billing details and settings your credential can read.",
+          "usage": "account view [OPTIONS]",
+          "aliases": [
+            "account ls",
+            "account list",
+            "account show"
+          ],
+          "route": {
+            "method": "GET",
+            "path": "/v1/account/"
+          },
+          "fields": [
+            "organization"
+          ],
+          "flags": [
+            {
+              "name": "organization",
+              "api": "organization",
+              "type": "string",
+              "optional": true,
+              "help": "Organization name or ID. A credential, named resource or sole membership can select the organization for you."
+            }
+          ],
+          "retry": "read",
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "summary": {
+            "command": "account view",
+            "summary": "Read your sign-in identity and account details."
+          },
+          "field_help": [
+            {
+              "field": "--organization ORGANIZATION",
+              "help": "Organization name or ID. A credential, named resource or sole membership can select the organization for you."
+            }
+          ],
+          "restricted": false,
+          "grantable": true
+        },
+        {
+          "name": "command view",
+          "description": "List customer management commands or read a named command's full definition. The response shows which commands this credential can grant to an API key.",
+          "usage": "command view [COMMAND] [OPTIONS]",
+          "aliases": [
+            "command ls",
+            "command list",
+            "command show"
+          ],
+          "route": {
+            "method": "GET",
+            "path": "/v1/command/"
+          },
+          "fields": [
+            "command",
+            "full"
+          ],
+          "positionals": [
+            {
+              "name": "command",
+              "api": "command",
+              "type": "string",
+              "optional": true,
+              "rest": true,
+              "help": "Command to describe, such as `pool create`. Omit to list commands."
+            }
+          ],
+          "flags": [
+            {
+              "name": "full",
+              "api": "full",
+              "type": "true|false",
+              "optional": true,
+              "help": "Include full definitions in the list. False returns names, summaries, routes and field names. Defaults to true. MCP defaults to false. A named command always gets its full definition.",
+              "tool_default": false
+            }
+          ],
+          "retry": "read",
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "summary": {
+            "command": "command view [COMMAND]",
+            "summary": "List customer management commands or read a named command's full definition."
+          },
+          "field_help": [
+            {
+              "field": "[COMMAND]",
+              "help": "Command to describe, such as `pool create`. Omit to list commands."
+            },
+            {
+              "field": "--full true|false",
+              "help": "Include full definitions in the list. False returns names, summaries, routes and field names. Defaults to true. MCP defaults to false. A named command always gets its full definition."
+            }
+          ],
+          "restricted": false,
+          "grantable": true
+        }
+      ]
+    }
+  },
+  "computers/create": {
+    "version": 1,
+    "data": {
+      "operation": {
+        "id": "76ca564a-861b-46fa-aea6-9157162e8659",
+        "kind": "create",
+        "computer_id": "d2f29c29-7e7a-4106-a67d-4f3b80b8b493",
+        "revision": 1,
+        "state": "accepted",
+        "created_at": "2026-11-16T12:00:00Z"
+      },
+      "request_id": "create-my-site",
+      "name": "my-site",
+      "ssh_dest": "my-site@heaven.dev",
+      "url": "https://my-site.heaven.dev"
+    }
+  },
+  "computers/delete": {
+    "version": 1,
+    "data": {
+      "results": [
+        {
+          "computer": {
+            "id": "3f1c9e2a-7b4d-4c8e-9a6f-2d5b8e1c7a90",
+            "name": "my-site"
+          },
+          "operation": {
+            "id": "deafe7d6-ee72-410a-ab53-10daa7e816a7",
+            "kind": "delete",
+            "computer_id": "3f1c9e2a-7b4d-4c8e-9a6f-2d5b8e1c7a90",
+            "revision": 2,
+            "state": "accepted",
+            "created_at": "2026-11-16T12:00:00Z"
+          },
+          "backup": {
+            "restorable": false
+          }
+        },
+        {
+          "computer": {
+            "id": "8a2d6f4b-1e3c-4b7a-8d9e-5c0f3a6b2e14",
+            "name": "my-api"
+          },
+          "operation": {
+            "id": "918ff1da-4685-4523-acef-87335f8881d8",
+            "kind": "delete",
+            "computer_id": "8a2d6f4b-1e3c-4b7a-8d9e-5c0f3a6b2e14",
+            "revision": 2,
+            "state": "accepted",
+            "created_at": "2026-11-16T12:00:00Z"
+          },
+          "backup": {
+            "restorable": false
+          }
+        }
+      ],
+      "request_id": "ae653002-20ab-46f8-aaee-3bf1a0fc0fcc",
+      "recovery": "Its disk and snapshots are deleted and its addresses stop working. Its name stays held for this account for 12 hours; after that, any account can take it."
+    }
+  },
+  "computers/view": {
+    "version": 1,
+    "data": {
+      "computers": [
+        {
+          "id": "8a2d6f4b-1e3c-4b7a-8d9e-5c0f3a6b2e14",
+          "name": "my-api",
+          "pool": "web",
+          "pool_id": "pool-72af6cc84286403e",
+          "state": "running",
+          "access": "owner",
+          "ssh_dest": "my-api@heaven.dev",
+          "url": "https://my-api.heaven.dev",
+          "size": {
+            "vcpus": 2,
+            "memory_mib": 7936,
+            "disk_bytes": 100000595968
+          },
+          "image": "2026.10.31-1",
+          "created_at": "2026-11-16T11:00:00Z",
+          "sharing": {
+            "people": 0,
+            "links": 0,
+            "public": false,
+            "website_access": "private"
+          },
+          "health": {
+            "ssh": "answering"
+          }
+        },
+        {
+          "id": "3f1c9e2a-7b4d-4c8e-9a6f-2d5b8e1c7a90",
+          "name": "my-site",
+          "pool": "web",
+          "pool_id": "pool-72af6cc84286403e",
+          "state": "running",
+          "access": "owner",
+          "ssh_dest": "my-site@heaven.dev",
+          "url": "https://my-site.heaven.dev",
+          "size": {
+            "vcpus": 2,
+            "memory_mib": 7936,
+            "disk_bytes": 100000595968
+          },
+          "image": "2026.10.31-1",
+          "created_at": "2026-11-16T11:00:00Z",
+          "sharing": {
+            "people": 0,
+            "links": 0,
+            "public": false,
+            "website_access": "private"
+          },
+          "health": {
+            "ssh": "answering"
+          }
+        }
+      ],
+      "total": 2
+    }
+  },
+  "exec/run": {
+    "version": 1,
+    "data": {
+      "output": "TGludXggbXktc2l0ZSA2LjguMC00OS1nZW5lcmljICM0OS1VYnVudHUgU01QIFBSRUVNUFRfRFlOQU1JQyB4ODZfNjQgR05VL0xpbnV4Cg==",
+      "exit_code": 0
+    }
+  },
+  "operations/read": {
+    "version": 1,
+    "data": {
+      "operation": {
+        "id": "1c6f3a9e-8d2b-4e75-a041-6b9c2e7d3f18",
+        "kind": "create",
+        "computer_id": "3f1c9e2a-7b4d-4c8e-9a6f-2d5b8e1c7a90",
+        "revision": 1,
+        "state": "complete",
+        "created_at": "2026-11-16T12:00:00Z",
+        "completed_at": "2026-11-16T12:00:00Z"
+      }
+    }
+  }
+}
