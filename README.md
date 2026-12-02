@@ -1,5 +1,11 @@
 # Heaven Go SDK
 
+[Heaven](https://heaven.dev) gives every agent a computer: a persistent Linux
+Computer with root access, in pools that share CPU, memory and storage. Start
+with [getting started](https://heaven.dev/docs/getting-started) and the
+[SDK guide](https://heaven.dev/docs/sdks#go); [pricing](https://heaven.dev/pricing)
+has the prices.
+
 Use a Heaven API key to manage persistent Computers over HTTPS from Go 1.22 or newer. The module uses the standard library.
 
 Add the module with `go get github.com/heavendotdev/sdk-go`.
