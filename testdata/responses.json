@@ -60,10 +60,6 @@
         "spending_cap_micros": null,
         "time_zone": "UTC",
         "usage_emails": true
-      },
-      "addresses": {
-        "addresses": [],
-        "limit": 2
       }
     }
   },
