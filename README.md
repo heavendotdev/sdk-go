@@ -10,6 +10,74 @@ Use a Heaven API key to manage persistent Computers over HTTPS from Go 1.22 or n
 
 Add the module with `go get github.com/heavendotdev/sdk-go`.
 
+## Project sandboxes
+
+Set a spending cap and fund your project in the dashboard. Create a project
+key with `create`, `status`, `exec`, `result` and `destroy` for this example.
+Set `HEAVEN_DOMAIN` to the **API host** in your project's **Settings**
+(hostname only) and `HEAVEN_API_KEY` to the project key. The example creates
+a temporary sandbox, runs a command and destroys the sandbox when the block exits.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "time"
+
+    heaven "github.com/heavendotdev/sdk-go"
+)
+
+func main() {
+    client, err := heaven.New(heaven.Config{})
+    if err != nil { log.Fatal(err) }
+    ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+    defer cancel()
+    err = client.WithSandbox(ctx, heaven.SandboxOptions{Seconds: 60}, func(box heaven.Sandbox) error {
+        job, err := box.Exec(ctx, "printf hello", heaven.SandboxChange{Detached: true})
+        if err != nil { return err }
+        result, err := job.Wait(ctx)
+        if err == nil { fmt.Println(result.Text()) }
+        return err
+    })
+    if err != nil { log.Fatal(err) }
+}
+```
+
+Share one client across goroutines. Use `CreateSandbox` with `Detached: true`, save the ticket and reconnect with `client.SandboxTicket(ctx, ticket)`. A cancelled wait returns the latest snapshot alongside the context error.
+
+Check the current project and allowed actions with `client.Project(ctx)`. For a suspended sandbox, `box.Storage(ctx, "")` shows expiration and charges. Review the maximum charge from `box.Quote(ctx, 3600)` before applying its quote ID with `box.Extend(ctx, quoteID, requestID)`.
+
+`Storage.Maximum` is the maximum charge in US microdollars. The first 24 hours are free. For paid storage, the quote gives the rate per GiB for 30 days in `Storage.MicrosPerGiB30Days` or per GiB for one second in `Storage.MicrosPerGiBSecond`. Only one rate is positive.
+
+### Resume an interrupted wait
+
+When a status read fails after acceptance, `APIError.OperationID` holds the
+lifecycle ticket or command job ID. Reconnect with `client.SandboxTicket(ctx, ticket)`
+for a lifecycle change or `box.Result(ctx, job)` for a job. Call `Wait(ctx)` on the returned snapshot with a fresh context.
+After reconnecting to a start ticket, check that `box.Phase` is
+`running`. A cancelled start also ends the wait.
+
+If you lost the first response before getting a ticket or job ID, retry
+only with the original request ID and identical fields. A new ID can
+start new work.
+
+A timeout only stops the local wait. If creation times out before the
+cleanup block starts, reconnect by ticket. You can cancel queued work
+with the `cancel` scope or destroy the sandbox if it started. Once
+entered, the block destroys its sandbox on exit even if a command times
+out. To keep work across disconnects, create the sandbox outside that
+block and save its stable ID and ticket.
+
+List entries expose the RFC 3339 creation time in `box.CreatedAt`, or
+`""` when absent. File transfers support up to 1 MiB. Read logs from
+the next byte offset while pending. Web previews are private by default.
+Only share an expiring link or make a preview public when intended.
+
+## Computers
+
 Set `HEAVEN_API_KEY` in your environment. The example creates one Computer in the pool you name, waits for it, runs `uname`, and requests deletion by the new Computer's ID. Its key needs the `create`, `operation view`, `exec` and `delete` commands.
 
 ```sh

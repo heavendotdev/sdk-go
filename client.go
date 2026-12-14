@@ -119,8 +119,8 @@ type call struct {
 }
 
 func (c *Client) send(ctx context.Context, s call) (Reply, error) {
-	var raw []byte
-	if s.body != nil {
+	raw, binary := s.body.([]byte)
+	if s.body != nil && !binary {
 		var err error
 		raw, err = json.Marshal(s.body)
 		if err != nil {
@@ -128,6 +128,9 @@ func (c *Client) send(ctx context.Context, s call) (Reply, error) {
 		}
 	}
 	budget := max(time.Minute, s.wait+10*time.Second)
+	if s.path == sandboxPath+"file" {
+		budget = 90 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	target := c.base
@@ -141,7 +144,9 @@ func (c *Client) send(ctx context.Context, s call) (Reply, error) {
 		req.Header.Set("Authorization", "Bearer "+c.key)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", userAgent)
-		if s.body != nil {
+		if binary {
+			req.Header.Set("Content-Type", "application/octet-stream")
+		} else if s.body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		if s.key != "" {
@@ -189,7 +194,22 @@ func readReply(resp *http.Response, s call) (Reply, error) {
 		Error   *APIError
 	}
 	dec := json.NewDecoder(resp.Body)
-	if err := dec.Decode(&body); err != nil {
+	if strings.HasPrefix(s.path, sandboxPath) || (s.path == "/v1/project/" && resp.StatusCode == 200) {
+		if s.method == "GET" && s.path == sandboxPath+"file" && resp.StatusCode == 200 {
+			raw, err := io.ReadAll(resp.Body)
+			return Reply{Data: raw}, err
+		}
+		body.Version = 1
+		if resp.StatusCode >= 400 {
+			var problem struct{ Code, Error string }
+			if err := dec.Decode(&problem); err != nil {
+				return Reply{}, err
+			}
+			body.Error = &APIError{Kind: problem.Code, Message: problem.Error}
+		} else if err := dec.Decode(&body.Data); err != nil {
+			return Reply{}, err
+		}
+	} else if err := dec.Decode(&body); err != nil {
 		return Reply{}, err
 	}
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
