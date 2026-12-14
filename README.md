@@ -48,9 +48,9 @@ func main() {
 
 Share one client across goroutines. Use `CreateSandbox` with `Detached: true`, save the ticket and reconnect with `client.SandboxTicket(ctx, ticket)`. A cancelled wait returns the latest snapshot alongside the context error.
 
-Check the current project and allowed actions with `client.Project(ctx)`. For a suspended sandbox, `box.Storage(ctx, "")` shows expiration and charges. Review the maximum charge from `box.Quote(ctx, 3600)` before applying its quote ID with `box.Extend(ctx, quoteID, requestID)`.
+Check the current project and allowed actions with `client.Project(ctx)`. For a suspended sandbox, `box.Storage(ctx, "")` returns the storage record. Paused and stopped sandboxes have free storage with no expiration. We’ll email you at least 30 days before introducing storage charges or retention limits.
 
-`Storage.Maximum` is the maximum charge in US microdollars. The first 24 hours are free. For paid storage, the quote gives the rate per GiB for 30 days in `Storage.MicrosPerGiB30Days` or per GiB for one second in `Storage.MicrosPerGiBSecond`. Only one rate is positive.
+`Storage.FreeUntil` and `Storage.ExpiresAt` are both zero for a current save. Older receipts keep their original dates and show the settled charge in US microdollars in `Storage.Charged`.
 
 ### Resume an interrupted wait
 

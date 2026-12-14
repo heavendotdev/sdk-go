@@ -2,6 +2,6 @@ package heaven
 
 // Version is this module's release. Its repository's tag is vVersion, made
 // when the release is published (sdk/RELEASING.md).
-const Version = "0.3.1"
+const Version = "0.3.2"
 
 const userAgent = "heaven-go/" + Version
