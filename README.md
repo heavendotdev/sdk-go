@@ -203,3 +203,7 @@ The SDK generates an idempotency key before sending each create or delete. To re
 Use `errors.As(err, &apiErr)` with `var apiErr *heaven.APIError` for Heaven refusals. `Kind`, `Message`, `OperationID`, `Action`, `URL` and `RetryAfter` (seconds) carry the server's explanation. After a lost answer a change has kind `unknown`. Check its operation or the Computer before trying again. An unavailable read has kind `unavailable`. The key stays at the configured origin and the client refuses redirects.
 
 In the module's directory, run `go test -race ./...` for the loopback tests and package build.
+
+To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `IdleSeconds: 300, OnIdle: "memory"` at creation. Use the files mode with nested VMs.
+
+Use `SandboxOptions.BudgetMicros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.

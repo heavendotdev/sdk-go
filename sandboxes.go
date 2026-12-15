@@ -53,7 +53,10 @@ type Sandbox struct {
 // Size and Seconds. Detached returns after acceptance. Reuse RequestID only
 // for an exact retry.
 type SandboxOptions struct {
+	IdleSeconds    int    `json:"idle_seconds,omitempty"`
+	OnIdle         string `json:"on_idle,omitempty"`
 	Outbound       string `json:"outbound,omitempty"`
+	BudgetMicros   *int64 `json:"budget_micros,omitempty"`
 	Name           string `json:"name,omitempty"`
 	Size           string `json:"size,omitempty"`
 	Nested         bool   `json:"nested,omitempty"`
