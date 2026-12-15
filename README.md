@@ -16,7 +16,7 @@ Set a spending cap and fund your project in the dashboard. Create a project
 key with `create`, `status`, `exec`, `result` and `destroy` for this example.
 Set `HEAVEN_DOMAIN` to the **API host** in your project's **Settings**
 (hostname only) and `HEAVEN_API_KEY` to the project key. The example creates
-a temporary sandbox, runs a command and destroys the sandbox when the block exits.
+a temporary sandbox, runs a command and deletes the sandbox when the block exits.
 
 ```go
 package main
@@ -46,9 +46,61 @@ func main() {
 }
 ```
 
-Share one client across goroutines. Use `CreateSandbox` with `Detached: true`, save the ticket and reconnect with `client.SandboxTicket(ctx, ticket)`. A cancelled wait returns the latest snapshot alongside the context error.
+Share one client across goroutines. Use `CreateSandbox` with `Detached: true`, save the ticket and reconnect with `client.SandboxTicket(ctx, ticket)`. A cancelled wait returns the latest snapshot alongside the context error. Reconnect to a sandbox with `client.GetSandbox(ctx, idOrName)`.
 
-Check the current project and allowed actions with `client.Project(ctx)`. For a suspended sandbox, `box.Storage(ctx, "")` returns the storage record. Paused and stopped sandboxes have free storage with no expiration. We’ll email you at least 30 days before introducing storage charges or retention limits.
+### Fork a stopped sandbox
+
+Use `child, err := stopped.Fork(ctx, heaven.SandboxForkOptions{})` on the handle returned by stop. The new sandbox
+has its own disk, identity and bill. The parent stays stopped. The disk
+copy includes saved credentials. Grant `fork` and `create`, plus `status`
+to wait for the child.
+
+### Stop, suspend and delete
+
+`box.Stop` saves the sandbox's files and ends its processes. Every size can
+stop, and `box.Start` boots it again from those files. `box.Suspend` asks
+to save memory as well as files, and `box.Resume` continues from that
+memory. Suspend works on every non-nested size.
+
+```go
+box, err := client.CreateSandbox(ctx, heaven.SandboxOptions{Size: "small", Seconds: 600})
+if err != nil { return err }
+saved, err := box.Suspend(ctx, heaven.SandboxChange{})
+if err != nil { return err } // memory was not saved, and nothing falls back to files
+box, err = saved.Resume(ctx, heaven.SandboxOptions{Size: "small", Seconds: 600})
+```
+
+Start and resume keep the original size, nesting mode and template version.
+For a prepared template, take `size`, `nested`, the template ID and its digest
+from the same project offer in `hvn sandbox templates --json`.
+
+```go
+client.CreateSandbox(ctx, heaven.SandboxOptions{Size: size, Nested: nested, Template: id, TemplateDigest: digest})
+```
+
+A finished stop or suspend has `Phase` `closed`, `Outcome` `suspended`
+and `Persistence` `files` or `memory`. Stop's wait fails unless the
+sandbox saved its files, and Suspend's unless it saved its memory. That
+`*APIError` has Kind `sandbox_failed`, the ticket in `OperationID`, and
+comes with the finished snapshot. `Start` and `Resume` take `Size` and
+`Seconds` and wait for `running`. `box.Delete` removes the sandbox for
+good and waits for `closed` with `Outcome` `destroyed`. `box.Destroy`
+does the same. Each takes `Detached` to return once accepted, and a
+`RequestID` for an exact retry. A wait only reads the ticket, so
+cancelling its context sends nothing and leaves the change running.
+`box.Cancel(ctx, requestID)` cancels a ticket that is still queued.
+
+A status read by ID or name can show `Phase` `suspended` with its
+`Persistence`. A ticket read with `client.SandboxTicket` returns the
+operation's own result, so check `Phase`, `Outcome` and `Persistence`
+there yourself.
+
+Sandbox IDs, names, tickets and job IDs are 1 to 64 letters, digits,
+dashes or underscores. The SDK refuses any other value before sending
+it. A `RequestID` given to `Exec` becomes the job ID, so it follows the
+same rule.
+
+Check the current project and allowed actions with `client.Project(ctx)`. For a suspended sandbox, `box.Storage(ctx, "")` returns the storage record. Storage is free for paused sandboxes, stopped sandboxes and named snapshots. None of them expire. We’ll email you at least 30 days before introducing storage charges or retention limits.
 
 `Storage.FreeUntil` and `Storage.ExpiresAt` are both zero for a current save. Older receipts keep their original dates and show the settled charge in US microdollars in `Storage.Charged`.
 
@@ -66,15 +118,24 @@ start new work.
 
 A timeout only stops the local wait. If creation times out before the
 cleanup block starts, reconnect by ticket. You can cancel queued work
-with the `cancel` scope or destroy the sandbox if it started. Once
-entered, the block destroys its sandbox on exit even if a command times
+with the `cancel` scope or delete the sandbox if it started. Once
+entered, the block deletes its sandbox on exit even if a command times
 out. To keep work across disconnects, create the sandbox outside that
 block and save its stable ID and ticket.
 
 List entries expose the RFC 3339 creation time in `box.CreatedAt`, or
-`""` when absent. File transfers support up to 1 MiB. Read logs from
+`""` when absent. The single-call file methods support up to 1 MiB. Read logs from
 the next byte offset while pending. Web previews are private by default.
 Only share an expiring link or make a preview public when intended.
+
+Use `box.Transfer` for [resumable transfers](https://runtime.heaven.dev/docs/files#resumable) under `/work`.
+Keep the ticket returned by `start`. Send up to 512 KiB of bytes per chunk
+and verify the whole file with a SHA-256 digest at `commit`.
+
+### Limit outbound access
+
+With SDK 0.4.0, use `SandboxOptions{Outbound: "off"}` at creation to disable outbound access.
+The setting survives a restart or resume. See [outbound access](https://runtime.heaven.dev/docs/sandboxes#outbound).
 
 ## Computers
 

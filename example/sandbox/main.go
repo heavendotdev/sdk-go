@@ -22,7 +22,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	if err = smoke(ctx, client); err != nil {
 		log.Fatal(err)
@@ -41,7 +41,8 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	if err != nil {
 		return err
 	}
-	opts := heaven.SandboxOptions{RequestID: "smoke-" + id, Seconds: 60, Detached: true}
+	size := os.Getenv("HEAVEN_TEST_MEMORY_SIZE")
+	opts := heaven.SandboxOptions{Size: size, RequestID: "smoke-" + id, Seconds: 60, Detached: true}
 	accepted, err := c.CreateSandbox(ctx, opts)
 	if err != nil {
 		return err
@@ -49,7 +50,7 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		_, endErr := accepted.Destroy(cleanup, heaven.SandboxChange{})
+		_, endErr := accepted.Delete(cleanup, heaven.SandboxChange{})
 		err = errors.Join(err, endErr)
 	}()
 	retry, err := c.CreateSandbox(ctx, opts)
@@ -84,7 +85,8 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	if !slices.ContainsFunc(list, func(s heaven.Sandbox) bool { return s.ID == box.ID }) {
 		return errors.New("missing sandbox")
 	}
-	const path = "/tmp/heaven-sdk-smoke"
+	// /var/tmp, unlike /tmp, survives a stop.
+	const path = "/var/tmp/heaven-sdk-smoke"
 	payload := []byte{0, 255, 65}
 	n, err := box.WriteFile(ctx, path, payload, "")
 	if err != nil {
@@ -121,6 +123,31 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	}
 	if !bytes.Equal(result.Output, logs.Output) || logs.Next != 5 {
 		return errors.New("logs differed from result")
+	}
+	// Stop keeps files on the default size. The wait fails unless files were saved.
+	stopped, err := box.Stop(ctx, heaven.SandboxChange{})
+	if err != nil {
+		return err
+	}
+	started, err := stopped.Start(ctx, heaven.SandboxOptions{Size: size, Seconds: 60})
+	if err != nil {
+		return err
+	}
+	kept, err := started.ReadFile(ctx, path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(kept, payload) {
+		return errors.New("file differed after stop and start")
+	}
+	if size != "" {
+		saved, err := started.Suspend(ctx, heaven.SandboxChange{})
+		if err != nil {
+			return err
+		}
+		if _, err = saved.Resume(ctx, heaven.SandboxOptions{Size: size, Seconds: 60}); err != nil {
+			return err
+		}
 	}
 	_, err = c.SandboxWallet(ctx)
 	return err

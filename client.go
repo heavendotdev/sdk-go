@@ -116,6 +116,8 @@ type call struct {
 	body              any
 	// The server may hold an operation read for longer than the usual timeout.
 	wait time.Duration
+	// A sandbox file transfer carries raw bytes and has its own budget.
+	files bool
 }
 
 func (c *Client) send(ctx context.Context, s call) (Reply, error) {
@@ -128,7 +130,7 @@ func (c *Client) send(ctx context.Context, s call) (Reply, error) {
 		}
 	}
 	budget := max(time.Minute, s.wait+10*time.Second)
-	if s.path == sandboxPath+"file" {
+	if s.files {
 		budget = 90 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
@@ -194,8 +196,8 @@ func readReply(resp *http.Response, s call) (Reply, error) {
 		Error   *APIError
 	}
 	dec := json.NewDecoder(resp.Body)
-	if strings.HasPrefix(s.path, sandboxPath) || (s.path == "/v1/project/" && resp.StatusCode == 200) {
-		if s.method == "GET" && s.path == sandboxPath+"file" && resp.StatusCode == 200 {
+	if sandboxRoute(s.path) || (s.path == projectPath && resp.StatusCode == 200) {
+		if s.method == "GET" && s.files && resp.StatusCode == 200 {
 			raw, err := io.ReadAll(resp.Body)
 			return Reply{Data: raw}, err
 		}
