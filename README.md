@@ -1,48 +1,73 @@
 # Heaven Go SDK
 
-[Heaven](https://heaven.dev) gives every agent a computer: a persistent Linux
-Computer with root access, in pools that share CPU, memory and storage. Start
-with [getting started](https://heaven.dev/docs/getting-started) and the
-[SDK guide](https://heaven.dev/docs/sdks#go); [pricing](https://heaven.dev/pricing)
-has the prices.
+Fast, reliable, and cheap sandboxes for coding agents.
 
-Use a Heaven API key to manage persistent Computers over HTTPS from Go 1.22 or newer. The module uses the standard library.
+Run tests in a Linux VM from Go. Disconnect while a job runs,
+retrieve its output by ID and [save the sandbox](https://heaven.dev/docs/saves) for later.
 
-Add the module with `go get github.com/heavendotdev/sdk-go`.
+[Quickstart](https://heaven.dev/docs/getting-started) | [Go guide](https://heaven.dev/docs/sdks#go) | [Prices](https://heaven.dev/docs/spending#prices)
+
+## Installation
+
+In a Go 1.22 or newer module, run `go get github.com/heavendotdev/sdk-go`.
+The SDK uses only the standard library.
 
 ## Project sandboxes
 
-Set a spending cap and fund your project in the dashboard. Create a project
-key with `create`, `status`, `exec`, `result` and `destroy` for this example.
-Set `HEAVEN_DOMAIN` to the **API host** in your project's **Settings**
-(hostname only) and `HEAVEN_API_KEY` to the project key. The example creates
-a temporary sandbox, runs a command and deletes the sandbox when the block exits.
+For local development, [install the CLI](https://heaven.dev/docs/cli#install)
+and run `hvn auth login` once. The SDK uses your selected project.
+After `hvn project use`, restart your program.
+
+For apps and CI, set `HEAVEN_API_KEY` to a [project key](https://heaven.dev/docs/keys#permissions)
+with `create`, `status`, `exec`, `result` and `destroy`. A key takes precedence
+over your CLI sign-in. For another deployment, also set `HEAVEN_DOMAIN` to
+its API hostname.
+
+This [example](https://github.com/heavendotdev/sdk-go/blob/main/example/main.go)
+creates a sandbox with a 60-second running limit. It starts `uname -s`,
+looks up the result by job ID, prints `Linux` and requests deletion on exit.
 
 ```go
 package main
 
 import (
-    "context"
-    "fmt"
-    "log"
-    "time"
+	"context"
+	"fmt"
+	"log"
+	"time"
 
-    heaven "github.com/heavendotdev/sdk-go"
+	heaven "github.com/heavendotdev/sdk-go"
 )
 
 func main() {
-    client, err := heaven.New(heaven.Config{})
-    if err != nil { log.Fatal(err) }
-    ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-    defer cancel()
-    err = client.WithSandbox(ctx, heaven.SandboxOptions{Seconds: 60}, func(box heaven.Sandbox) error {
-        job, err := box.Exec(ctx, "printf hello", heaven.SandboxChange{Detached: true})
-        if err != nil { return err }
-        result, err := job.Wait(ctx)
-        if err == nil { fmt.Println(result.Text()) }
-        return err
-    })
-    if err != nil { log.Fatal(err) }
+	client, err := heaven.New(heaven.Config{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err = client.WithSandbox(ctx, heaven.SandboxOptions{Seconds: 60}, func(box heaven.Sandbox) error {
+		job, err := box.Exec(ctx, "uname -s", heaven.SandboxChange{Detached: true})
+		if err != nil {
+			return err
+		}
+		result, err := box.Result(ctx, job.Job)
+		if err != nil {
+			return err
+		}
+		result, err = result.Wait(ctx)
+		if err != nil {
+			return err
+		}
+		if *result.ExitCode != 0 {
+			return fmt.Errorf("uname exited with %d", *result.ExitCode)
+		}
+		fmt.Print(result.Text())
+		return nil
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -134,16 +159,21 @@ and verify the whole file with a SHA-256 digest at `commit`.
 
 ### Limit outbound access
 
-With SDK 0.4.0, use `SandboxOptions{Outbound: "off"}` at creation to disable outbound access.
+Use `SandboxOptions{Outbound: "off"}` at creation to disable outbound access.
 The setting survives a restart or resume. See [outbound access](https://runtime.heaven.dev/docs/sandboxes#outbound).
 
-## Computers
+### Limit spending
 
-Set `HEAVEN_API_KEY` in your environment. The example creates one Computer in the pool you name, waits for it, runs `uname`, and requests deletion by the new Computer's ID. Its key needs the `create`, `operation view`, `exec` and `delete` commands.
+To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `IdleSeconds: 300, OnIdle: "memory"` at creation. Use the files mode with nested VMs.
 
-```sh
-go run ./example my-pool
-```
+Use `SandboxOptions.BudgetMicros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
+
+## Legacy Computers
+
+The following methods use the original Pools service and its own credentials.
+Project keys work with the sandbox API above. If you still use Computers,
+[export your work](https://pools.heaven.dev/docs/snapshots#export) before
+the service closes on December 23, 2026.
 
 To run a command on a Computer you already have:
 
@@ -196,14 +226,12 @@ Files move as the user a command runs as, and need what `Exec` needs: the `exec`
 
 `Command` handles other JSON commands using the live catalog. For instance, `client.Command(ctx, "pool view", map[string]any{"pool": "web"}, "")` returns the full JSON data. GET fields support strings, string slices, integers and booleans. Each response includes the request reference and command exit status. A multi-Computer deletion may return a refusal on an individual result.
 
-## Lost answers and refusals
+### Lost answers and refusals
 
 The SDK generates an idempotency key before sending each create or delete. To retry the change across a program restart, save an ID from `heaven.NewRequestID()` before the first call and supply the same ID on every attempt. The SDK can resend a read or a keyed change once after an interrupted reply. It never resends an exec. Bounded exec accepts up to 1 MiB of input, returns up to 1 MiB of combined output, and runs for at most 30 seconds.
 
 Use `errors.As(err, &apiErr)` with `var apiErr *heaven.APIError` for Heaven refusals. `Kind`, `Message`, `OperationID`, `Action`, `URL` and `RetryAfter` (seconds) carry the server's explanation. After a lost answer a change has kind `unknown`. Check its operation or the Computer before trying again. An unavailable read has kind `unavailable`. The key stays at the configured origin and the client refuses redirects.
 
+## Tests
+
 In the module's directory, run `go test -race ./...` for the loopback tests and package build.
-
-To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `IdleSeconds: 300, OnIdle: "memory"` at creation. Use the files mode with nested VMs.
-
-Use `SandboxOptions.BudgetMicros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.

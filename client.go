@@ -1,4 +1,6 @@
-// Package heaven is a client for Heaven's HTTPS command API.
+// Package heaven runs code in isolated Linux sandboxes for coding agents.
+// Use Client.WithSandbox for temporary work or Client.CreateSandbox to
+// keep a sandbox across connections. The Computer API is for legacy pools.
 package heaven
 
 import (
@@ -20,7 +22,8 @@ import (
 )
 
 // Config selects the Heaven origin and the key sent there. Empty values use
-// HEAVEN_DOMAIN (default heaven.dev) and HEAVEN_API_KEY.
+// HEAVEN_DOMAIN (default heaven.dev) and HEAVEN_API_KEY. Without a key or
+// an explicit BaseURL, sandbox requests use the project saved by hvn auth login.
 type Config struct {
 	BaseURL   string
 	APIKey    string
@@ -33,9 +36,10 @@ func (cfg Config) GoString() string { return cfg.String() }
 
 // Client is safe for concurrent use.
 type Client struct {
-	base url.URL
-	key  string
-	http *http.Client
+	login *projectLogin
+	base  url.URL
+	key   string
+	http  *http.Client
 }
 
 func (c Client) String() string   { return "heaven.Client(" + c.base.Host + ")" }
@@ -43,6 +47,21 @@ func (c Client) GoString() string { return c.String() }
 
 // New creates a client configured for one Heaven origin.
 func New(cfg Config) (*Client, error) {
+	var login *projectLogin
+	if cfg.APIKey == "" {
+		key, set := os.LookupEnv("HEAVEN_API_KEY")
+		if !set && cfg.BaseURL == "" {
+			var err error
+			login, err = readProjectLogin()
+			if err != nil {
+				return nil, err
+			}
+			cfg.BaseURL = "https://" + login.host
+		} else if key == "" {
+			return nil, errors.New("heaven: set HEAVEN_API_KEY or Config.APIKey")
+		}
+		cfg.APIKey = key
+	}
 	if cfg.BaseURL == "" {
 		domain := os.Getenv("HEAVEN_DOMAIN")
 		if domain == "" {
@@ -58,17 +77,11 @@ func New(cfg Config) (*Client, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
 		return nil, errors.New("heaven: HTTP requires a loopback address")
 	}
-	if cfg.APIKey == "" {
-		cfg.APIKey = os.Getenv("HEAVEN_API_KEY")
-	}
-	if cfg.APIKey == "" {
-		return nil, errors.New("heaven: set HEAVEN_API_KEY or Config.APIKey")
-	}
 	httpClient := &http.Client{
 		Transport:     cfg.Transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Client{base: *u, key: cfg.APIKey, http: httpClient}, nil
+	return &Client{login: login, base: *u, key: cfg.APIKey, http: httpClient}, nil
 }
 
 // NewRequestID makes a key that the caller can save before sending a change.
@@ -138,12 +151,25 @@ func (c *Client) send(ctx context.Context, s call) (Reply, error) {
 	target := c.base
 	target.Path = s.path
 	target.RawQuery = s.query.Encode()
+	key := c.key
+	if c.login != nil {
+		if !sandboxRoute(s.path) && s.path != projectPath {
+			return Reply{}, errors.New("heaven: use an API key outside the signed-in project")
+		}
+		q := target.Query()
+		if q.Has("project") && q.Get("project") != c.login.project {
+			return Reply{}, errors.New("heaven: choose the project with hvn project use")
+		}
+		q.Set("project", c.login.project)
+		target.RawQuery = q.Encode()
+		key = c.login.token
+	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, s.method, target.String(), bytes.NewReader(raw))
 		if err != nil {
 			return Reply{}, err
 		}
-		req.Header.Set("Authorization", "Bearer "+c.key)
+		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", userAgent)
 		if binary {
