@@ -153,20 +153,20 @@ List entries expose the RFC 3339 creation time in `box.CreatedAt`, or
 the next byte offset while pending. Web previews are private by default.
 Only share an expiring link or make a preview public when intended.
 
-Use `box.Transfer` for [resumable transfers](https://runtime.heaven.dev/docs/files#resumable) under `/work`.
+Use `box.Transfer` for [resumable transfers](https://heaven.dev/docs/files#resumable) under `/work`.
 Keep the ticket returned by `start`. Send up to 512 KiB of bytes per chunk
 and verify the whole file with a SHA-256 digest at `commit`.
 
 ### Limit outbound access
 
 Use `SandboxOptions{Outbound: "off"}` at creation to disable outbound access.
-The setting survives a restart or resume. See [outbound access](https://runtime.heaven.dev/docs/sandboxes#outbound).
+The setting survives a restart or resume. See [outbound access](https://heaven.dev/docs/sandboxes#outbound).
 
 ### Limit spending
 
-To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `IdleSeconds: 300, OnIdle: "memory"` at creation. Use the files mode with nested VMs.
+To [pause after five quiet minutes](https://heaven.dev/docs/sandboxes#idle), pass `IdleSeconds: 300, OnIdle: "memory"` at creation. Use the files mode with nested VMs.
 
-Use `SandboxOptions.BudgetMicros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
+Use `SandboxOptions.BudgetMicros` at creation to [cap lifetime sandbox compute](https://heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
 
 ## Legacy Computers
 
