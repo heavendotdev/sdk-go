@@ -170,10 +170,14 @@ Use `SandboxOptions.BudgetMicros` at creation to [cap lifetime sandbox compute](
 
 ## Legacy Computers
 
-The following methods use the original Pools service and its own credentials.
-Project keys work with the sandbox API above. If you still use Computers,
-[export your work](https://pools.heaven.dev/docs/snapshots#export) before
-the service closes on December 23, 2026.
+[Export your work](https://pools.heaven.dev/docs/snapshots#export) before
+Computers and pools close at the end of December 23, 2026 UTC.
+See [Moving from Heaven Computers](https://heaven.dev/docs/pools).
+
+For legacy requests only, set `HEAVEN_DOMAIN=pools.heaven.dev` and provide
+your existing Computer API key through `HEAVEN_API_KEY` in the same process.
+Keep these settings separate from sandbox clients. Never send a project
+key to the legacy service.
 
 To run a command on a Computer you already have:
 
