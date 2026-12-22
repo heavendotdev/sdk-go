@@ -37,12 +37,13 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	if project.Selected == "" || project.Selected != project.Project.ID {
 		return errors.New("wrong project selected")
 	}
-	id, err := heaven.NewRequestID()
+	id, err := heaven.NewIdempotencyKey()
 	if err != nil {
 		return err
 	}
-	size := os.Getenv("HEAVEN_TEST_MEMORY_SIZE")
-	opts := heaven.SandboxOptions{Size: size, RequestID: "smoke-" + id, Seconds: 60, Detached: true}
+	memory := os.Getenv("HEAVEN_TEST_MEMORY_SIZE")
+	labels := map[string]string{"test": "smoke"}
+	opts := heaven.SandboxOptions{Size: memory, IdempotencyKey: "smoke-" + id, StopAfterSeconds: 60, Labels: labels, Detached: true}
 	accepted, err := c.CreateSandbox(ctx, opts)
 	if err != nil {
 		return err
@@ -57,28 +58,27 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	if err != nil {
 		return err
 	}
-	if retry.ID != accepted.ID || retry.Ticket != accepted.Ticket {
+	if retry.ID != accepted.ID || retry.Run != accepted.Run {
 		return errors.New("create retry changed target")
 	}
-	ticket, err := c.SandboxTicket(ctx, accepted.Ticket)
+	if _, err = accepted.Wait(ctx); err != nil {
+		return err
+	}
+	box, err := c.GetRun(ctx, accepted.Run)
 	if err != nil {
 		return err
 	}
-	box, err := ticket.Wait(ctx)
-	if err != nil {
-		return err
+	if box.ID != accepted.ID || box.State != "running" {
+		return errors.New("the run did not reach running")
 	}
-	if box.ID != accepted.ID || box.Phase != "running" {
-		return errors.New("ticket did not reach running")
-	}
-	found, err := c.GetSandbox(ctx, box.ID)
+	found, err := c.GetSandbox(ctx, box.Name)
 	if err != nil {
 		return err
 	}
 	if found.ID != box.ID {
-		return errors.New("reconnect changed sandbox")
+		return errors.New("the name led to another sandbox")
 	}
-	list, err := c.ListSandboxes(ctx)
+	list, err := c.ListSandboxes(ctx, heaven.SandboxListOptions{States: []string{"running"}, Labels: labels})
 	if err != nil {
 		return err
 	}
@@ -106,30 +106,31 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	if err != nil {
 		return err
 	}
-	snapshot, err := box.Result(ctx, job.Job)
+	job, err = box.Result(ctx, job.ID)
 	if err != nil {
 		return err
 	}
-	result, err := snapshot.Wait(ctx)
+	result, err := job.Wait(ctx)
 	if err != nil {
 		return err
 	}
-	if *result.ExitCode != 0 || result.Text() != "smoke" {
+	if *result.ExitCode != 0 || result.Stdout != "smoke" {
 		return errors.New("command failed")
 	}
-	logs, err := box.Logs(ctx, job.Job, 0)
+	logs, err := box.Logs(ctx, job.ID, result.Next)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(result.Output, logs.Output) || logs.Next != 5 {
-		return errors.New("logs differed from result")
+	if logs.Stdout != "" {
+		return errors.New("logs repeated what was read")
 	}
-	// Stop keeps files on the default size. The wait fails unless files were saved.
-	stopped, err := box.Stop(ctx, heaven.SandboxChange{})
-	if err != nil {
-		return err
+	// Every size keeps its files. A second stop changes nothing.
+	for range 2 {
+		if _, err = box.Stop(ctx, heaven.SandboxChange{}); err != nil {
+			return err
+		}
 	}
-	started, err := stopped.Start(ctx, heaven.SandboxOptions{Size: size, Seconds: 60})
+	started, err := box.Start(ctx, heaven.SandboxStartOptions{StopAfterSeconds: 60})
 	if err != nil {
 		return err
 	}
@@ -140,12 +141,26 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	if !bytes.Equal(kept, payload) {
 		return errors.New("file differed after stop and start")
 	}
-	if size != "" {
-		saved, err := started.Suspend(ctx, heaven.SandboxChange{})
+	if memory != "" {
+		idle, end, none := 600, 3600, 0
+		timed, err := started.Update(ctx, heaven.SandboxTimers{IdleTimeoutSeconds: &idle, StopAfterSeconds: &end})
 		if err != nil {
 			return err
 		}
-		if _, err = saved.Resume(ctx, heaven.SandboxOptions{Size: size, Seconds: 60}); err != nil {
+		if timed.IdleTimeoutSeconds == nil || *timed.IdleTimeoutSeconds != 600 || timed.StopAt == nil {
+			return errors.New("update did not set the times")
+		}
+		if timed, err = started.Update(ctx, heaven.SandboxTimers{StopAfterSeconds: &none}); err != nil {
+			return err
+		}
+		if timed.IdleTimeoutSeconds == nil || *timed.IdleTimeoutSeconds != 600 || timed.StopAt != nil {
+			return errors.New("update changed the wrong time")
+		}
+		saved, err := started.Pause(ctx, heaven.SandboxChange{})
+		if err != nil {
+			return err
+		}
+		if _, err = saved.Resume(ctx, heaven.SandboxStartOptions{StopAfterSeconds: 60}); err != nil {
 			return err
 		}
 	}

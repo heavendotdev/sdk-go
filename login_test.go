@@ -39,7 +39,7 @@ func TestProjectLogin(t *testing.T) {
 	write(path, `{"id":"current","token":"hcli_fixture","expires_at":"2099-01-01T00:00:00Z"}`)
 	write(path+".project", `{"session":"current","project":"11111111-2222-4333-8444-555555555555"}`)
 	cfg := Config{Transport: loginTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() != "https://runtime.example/v1/sandboxes?project=11111111-2222-4333-8444-555555555555" || r.Header.Get("Authorization") != "Bearer hcli_fixture" {
+		if r.URL.String() != "https://runtime.example/v2/sandboxes?limit=200&project=11111111-2222-4333-8444-555555555555" || r.Header.Get("Authorization") != "Bearer hcli_fixture" {
 			t.Fatal("wrong origin, project or credential")
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"sandboxes":[]}`))}, nil
@@ -54,7 +54,7 @@ func TestProjectLogin(t *testing.T) {
 	}
 	t.Setenv("HEAVEN_PROJECT_ID", "")
 	write(path+".project", `{"session":"previous","project":"11111111-2222-4333-8444-555555555555"}`)
-	if _, err := c.ListSandboxes(context.Background()); err != nil {
+	if _, err := c.ListSandboxes(context.Background(), SandboxListOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "project use") {

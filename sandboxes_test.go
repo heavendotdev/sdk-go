@@ -1,659 +1,563 @@
 package heaven_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
+	"time"
 
 	heaven "github.com/heavendotdev/sdk-go"
 )
 
-const queuedBox = `{"sandbox":"s","ticket":"t","phase":"queued","pending":true}`
-const runningBox = `{"sandbox":"s","ticket":"t","phase":"running","pending":false}`
-const closedBox = `{"sandbox":"s","ticket":"t","phase":"closed","pending":false,"outcome":"destroyed"}`
-
-func savedBox(persistence string) string {
-	return fmt.Sprintf(`{"sandbox":"s","ticket":"t","phase":"closed","outcome":"suspended","persistence":%q}`, persistence)
+// seen is one request as Heaven saw it.
+type seen struct {
+	Method, Path, Query, Key, Type, Body string
+	At                                   time.Time
 }
 
-// hit is one request as the server saw it.
-type hit struct{ Method, Path, Query, Key, Type, Body string }
-
-// record serves reply for each request and keeps every request it saw.
-func record(t *testing.T, reply func(hit) (int, string)) (*heaven.Client, func() []hit) {
-	var mu sync.Mutex
-	var hits []hit
-	c := client(t, func(w http.ResponseWriter, r *http.Request) {
-		data, _ := io.ReadAll(r.Body)
-		h := hit{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Idempotency-Key"), r.Header.Get("Content-Type"), string(data)}
-		mu.Lock()
-		hits = append(hits, h)
-		mu.Unlock()
-		status, body := reply(h)
-		w.WriteHeader(status)
-		fmt.Fprint(w, body)
-	})
-	return c, func() []hit {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(hits)
+func (r seen) line() string {
+	if r.Query != "" {
+		return r.Method + " " + r.Path + "?" + r.Query
 	}
+	return r.Method + " " + r.Path
 }
 
-func TestSandboxLocalCancellation(t *testing.T) {
-	c, hits := record(t, func(h hit) (int, string) {
-		switch h.Method + " " + h.Path {
-		case "POST /v1/sandboxes":
-			return 202, queuedBox
-		case "POST /v1/sandbox-tickets/t/cancel":
-			return 200, `{"sandbox":"s","ticket":"t","phase":"closed","outcome":"cancelled"}`
-		case "GET /v1/sandboxes/other":
-			return 403, `{"error":"wrong project","code":"forbidden"}`
-		}
-		t.Error(h)
-		return 404, `{"error":"no route","code":"not_found"}`
-	})
-	ctx := context.Background()
-	box, err := c.CreateSandbox(ctx, heaven.SandboxOptions{Detached: true, RequestID: "create-1", Nested: true, Template: strings.Repeat("a", 64), TemplateDigest: strings.Repeat("b", 64)})
-	if err != nil || !box.Pending {
-		t.Fatal(box, err)
-	}
-	done, cancel := context.WithCancel(ctx)
-	cancel()
-	box, err = box.Wait(done)
-	if !errors.Is(err, context.Canceled) || box.Ticket != "t" || !box.Pending {
-		t.Fatal(box, err)
-	}
-	if _, err = box.Cancel(ctx, "cancel-1"); err != nil {
-		t.Fatal(err)
-	}
-	_, err = c.GetSandbox(ctx, "other")
-	var api *heaven.APIError
-	if !errors.As(err, &api) || api.Kind != "forbidden" || api.Status != 403 {
-		t.Fatal(err)
-	}
-	// The cancelled wait read nothing, and the cancel is a keyed {} on the ticket alone.
-	want := []hit{
-		{"POST", "/v1/sandboxes", "", "create-1", "application/json", fmt.Sprintf(`{"nested":true,"template":%q,"template_digest":%q}`, strings.Repeat("a", 64), strings.Repeat("b", 64))},
-		{"POST", "/v1/sandbox-tickets/t/cancel", "", "cancel-1", "application/json", "{}"},
-		{"GET", "/v1/sandboxes/other", "", "", "", ""},
-	}
-	if got := hits(); !slices.Equal(got, want) {
-		t.Fatalf("got %+v", got)
-	}
+// reply is an answer. Its zero value is a connection that fails.
+type reply struct {
+	status int
+	body   string
 }
 
-func TestSandboxProject(t *testing.T) {
-	var cleaned atomic.Bool
-	c := client(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" && r.Header.Get("Idempotency-Key") == "" {
-			t.Error("missing key")
-		}
-		q := r.URL.Query()
-		switch r.Method + " " + r.URL.Path {
-		case "POST /v1/sandboxes":
-			w.WriteHeader(202)
-			fmt.Fprint(w, queuedBox)
-		case "GET /v1/sandbox-tickets/t":
-			fmt.Fprint(w, runningBox)
-		case "POST /v1/sandboxes/s/exec":
-			var body map[string]string
-			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 || body["command"] != "cmd" || body["job"] != "j" || r.Header.Get("Idempotency-Key") != "j" {
-				t.Error(body)
-			}
-			w.WriteHeader(202)
-			fmt.Fprint(w, `{"job":"j","sandbox":"s","pending":true}`)
-		case "GET /v1/sandboxes/s/jobs/j":
-			fmt.Fprint(w, `{"job":"j","sandbox":"s","exit_code":7,"output":"b2sK"}`)
-		case "GET /v1/sandboxes/s/jobs/j/logs":
-			if q.Get("offset") != "1" {
-				t.Error(q)
-			}
-			fmt.Fprint(w, `{"output":"/w==","next":2}`)
-		case "GET /v1/sandboxes/s/files", "POST /v1/sandboxes/s/files":
-			if q.Get("path") != "/a b" || len(q) != 1 {
-				t.Error(q)
-			}
-			if r.Method == "GET" {
-				w.Write([]byte{255})
-				return
-			}
-			data, _ := io.ReadAll(r.Body)
-			if string(data) != "\xff" || r.Header.Get("Content-Type") != "application/octet-stream" {
-				t.Error(data)
-			}
-			fmt.Fprint(w, `{"bytes":1}`)
-		case "POST /v1/sandboxes/s/transfer":
-			var b struct {
-				Ticket   string
-				Data     []byte
-				Transfer heaven.SandboxTransfer
-			}
-			if json.NewDecoder(r.Body).Decode(&b) != nil || b.Ticket != "t" || b.Transfer.Step != "chunk" || string(b.Data) != "abc" {
-				t.Error("invalid transfer request")
-			}
-			fmt.Fprint(w, `{"ticket":"t","size":3,"offset":3}`)
-		case "POST /v1/sandboxes/s/previews":
-			var body map[string]any
-			if json.NewDecoder(r.Body).Decode(&body) != nil || body["visibility"] != "private" || body["port"] != float64(3000) || body["sandbox"] != nil {
-				t.Error(body)
-			}
-			fmt.Fprint(w, `{"name":"demo","revision":1}`)
-		case "GET /v1/sandboxes/s/previews":
-			fmt.Fprint(w, `{"previews":[{"name":"demo","revision":1}]}`)
-		case "POST /v1/sandboxes/s/previews/withdraw":
-			var body map[string]any
-			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 || body["name"] != "demo" || body["revision"] != float64(1) {
-				t.Error(body)
-			}
-			fmt.Fprint(w, `{"withdrawn":true}`)
-		case "DELETE /v1/sandboxes/s":
-			if data, _ := io.ReadAll(r.Body); len(data) != 0 || r.Header.Get("Content-Type") != "" {
-				t.Error("delete sent a body")
-			}
-			cleaned.Store(true)
-			fmt.Fprint(w, closedBox)
-		default:
-			t.Error(r.Method, r.URL.Path)
-		}
-	})
-	ctx := context.Background()
-	callback := errors.New("callback")
-	err := c.WithSandbox(ctx, heaven.SandboxOptions{}, func(s heaven.Sandbox) error {
-		job, err := s.Exec(ctx, "cmd", heaven.SandboxChange{RequestID: "j"})
-		if err != nil || job.Text() != "ok\n" || job.ExitCode == nil || *job.ExitCode != 7 {
-			t.Fatal(job, err)
-		}
-		logs, err := s.Logs(ctx, "j", 1)
-		if err != nil || logs.Next != 2 || string(logs.Output) != "\xff" {
-			t.Fatal(logs, err)
-		}
-		if v, err := s.Transfer(ctx, heaven.SandboxTransfer{ID: "up", Path: "project/a", Direction: "upload", Step: "chunk"}, "t", []byte("abc")); err != nil || v.Offset != 3 {
-			t.Fatal(v, err)
-		}
-		if count, err := s.WriteFile(ctx, "/a b", []byte{255}, ""); err != nil || count != 1 {
-			t.Fatal(count, err)
-		}
-		if data, err := s.ReadFile(ctx, "/a b"); err != nil || string(data) != "\xff" {
-			t.Fatal(data, err)
-		}
-		p, err := s.Preview(ctx, 3000, heaven.PreviewOptions{})
-		if err != nil || p.Revision != 1 {
-			t.Fatal(p, err)
-		}
-		if list, err := s.Previews(ctx); err != nil || len(list) != 1 || list[0].Name != "demo" {
-			t.Fatal(list, err)
-		}
-		if ok, err := s.Withdraw(ctx, p.Name, p.Revision, ""); err != nil || !ok {
-			t.Fatal(ok, err)
-		}
-		return callback
-	})
-	if !errors.Is(err, callback) || !cleaned.Load() {
-		t.Fatal(err, cleaned.Load())
-	}
+// hang is an answer that never comes.
+var hang = reply{status: -1}
+
+type fake struct {
+	*heaven.Client
+	seen   []seen
+	answer func(seen) reply
 }
 
-func TestSandboxProjectStorageAndJobRetry(t *testing.T) {
-	var first atomic.Pointer[string]
-	c := client(t, func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/project/":
-			fmt.Fprint(w, `{"selected":"p","project":{"id":"p"},"actions":["files"]}`)
-		case "GET /v1/project/wallet":
-			fmt.Fprint(w, `{"cap":10,"available":4}`)
-		case "GET /v1/sandboxes/s":
-			fmt.Fprint(w, runningBox)
-		case "GET /v1/sandboxes/s/storage":
-			if q.Get("save") != "save" || len(q) != 1 {
-				t.Error(q)
-			}
-			fmt.Fprint(w, `{"storage":{"save":"save","free_until":10}}`)
-		case "POST /v1/sandboxes/s/storage/quote":
-			var body map[string]any
-			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body["seconds"] != float64(90) {
-				t.Error(body)
-			}
-			fmt.Fprint(w, `{"storage":{"quote":"price","maximum":20,"micros_per_gib_second":0,"micros_per_gib_30_days":20000}}`)
-		case "POST /v1/sandboxes/s/storage/extend":
-			var body map[string]any
-			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body["quote"] != "price" || r.Header.Get("Idempotency-Key") != "extend-1" {
-				t.Error(body)
-			}
-			fmt.Fprint(w, `{"storage":{"expires_at":100}}`)
-		case "POST /v1/sandboxes/s/exec":
-			var body map[string]string
-			job := r.Header.Get("Idempotency-Key")
-			if json.NewDecoder(r.Body).Decode(&body) != nil || job == "" || body["job"] != job {
-				t.Error(body)
-			}
-			if first.CompareAndSwap(nil, &job) {
-				conn, _, err := w.(http.Hijacker).Hijack()
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				conn.Close()
-				return
-			}
-			if *first.Load() != job {
-				t.Error("job changed during retry")
-			}
-			json.NewEncoder(w).Encode(map[string]any{"job": job, "sandbox": "s", "exit_code": 0})
-		default:
-			t.Error(r.Method, r.URL.Path)
-		}
-	})
-	ctx := context.Background()
-	if project, err := c.Project(ctx); err != nil || project.Selected != "p" || project.Project.ID != "p" {
-		t.Fatal(project, err)
+// RoundTrip answers on the caller's clock. A real connection would leave
+// the synctest bubble.
+func (f *fake) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body []byte
+	if r.Body != nil {
+		body, _ = io.ReadAll(r.Body)
 	}
-	if wallet, err := c.SandboxWallet(ctx); err != nil || wallet.Cap != 10 || wallet.Available != 4 {
-		t.Fatal(wallet, err)
+	h := seen{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Idempotency-Key"), r.Header.Get("Content-Type"), string(body), time.Now()}
+	f.seen = append(f.seen, h)
+	if r.URL.Host != "localhost" || r.Header.Get("Authorization") != "Bearer test-only" {
+		panic("the key went to " + r.URL.String())
 	}
-	box, err := c.GetSandbox(ctx, "s")
+	a := f.answer(h)
+	switch a {
+	case reply{}:
+		return nil, errors.New("connection reset")
+	case hang:
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	w := httptest.NewRecorder()
+	w.WriteHeader(a.status)
+	w.WriteString(a.body)
+	return w.Result(), nil
+}
+
+func serve(t *testing.T, answer func(seen) reply) *fake {
+	t.Helper()
+	f := &fake{answer: answer}
+	c, err := heaven.New(heaven.Config{APIKey: "test-only", BaseURL: "http://localhost", Transport: f})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved, err := box.Storage(ctx, "save"); err != nil || saved.Storage.FreeUntil != 10 {
-		t.Fatal(saved, err)
-	}
-	quote, err := box.Quote(ctx, 90)
-	if err != nil || quote.Storage.Maximum != 20 || quote.Storage.MicrosPerGiB30Days != 20_000 {
-		t.Fatal(quote, err)
-	}
-	if saved, err := box.Extend(ctx, quote.Storage.Quote, "extend-1"); err != nil || saved.Storage.ExpiresAt != 100 {
-		t.Fatal(saved, err)
-	}
-	if job, err := box.Exec(ctx, "true", heaven.SandboxChange{}); err != nil || job.Job != *first.Load() {
-		t.Fatal(job, err)
-	}
+	f.Client = c
+	return f
 }
 
-func TestSandboxPollErrorsAndCreationTime(t *testing.T) {
-	const created = "2026-12-13T10:01:00Z"
-	var n atomic.Int32
-	c := client(t, func(w http.ResponseWriter, r *http.Request) {
-		step := n.Add(1)
-		paths := map[int32]string{
-			1: "POST /v1/sandboxes", 2: "GET /v1/sandbox-tickets/t", 3: "GET /v1/sandbox-tickets/t",
-			4: "POST /v1/sandboxes/s/exec", 5: "GET /v1/sandboxes/s/jobs/j", 6: "GET /v1/sandboxes/s/jobs/j",
-			7: "GET /v1/sandboxes",
+// script answers in order.
+func script(t *testing.T, replies ...reply) *fake {
+	return serve(t, func(seen) reply {
+		if len(replies) == 0 {
+			return refusal(500, "not_scripted", nil)
 		}
-		if got := r.Method + " " + r.URL.Path; got != paths[step] {
-			t.Errorf("step %d got %s", step, got)
-		}
-		switch step {
-		case 1:
-			w.WriteHeader(202)
-			fmt.Fprint(w, queuedBox)
-		case 2, 5:
-			w.WriteHeader(403)
-			fmt.Fprint(w, `{"error":"cannot poll","code":"forbidden"}`)
-		case 3:
-			fmt.Fprint(w, runningBox)
-		case 4:
-			w.WriteHeader(202)
-			fmt.Fprint(w, `{"sandbox":"s","job":"j","pending":true}`)
-		case 6:
-			fmt.Fprint(w, `{"sandbox":"s","job":"j","exit_code":7}`)
-		case 7:
-			fmt.Fprintf(w, `{"sandboxes":[{"sandbox":"s","ticket":"t","phase":"running","created_at":%q,"persistence":"files"}]}`, created)
-		}
+		next := replies[0]
+		replies = replies[1:]
+		return next
 	})
-	ctx := context.Background()
-	box, err := c.CreateSandbox(ctx, heaven.SandboxOptions{})
-	var api *heaven.APIError
-	if !errors.As(err, &api) || api.Kind != "forbidden" || api.Status != 403 || api.OperationID != "t" || box.Ticket != "t" {
-		t.Fatal(box, err)
+}
+
+type fields map[string]any
+
+func answer(status int, body, more fields) reply {
+	for k, v := range more {
+		body[k] = v
 	}
-	box, err = c.SandboxTicket(ctx, api.OperationID)
-	if err != nil || box.CreatedAt != "" {
-		t.Fatal(box, err)
+	b, _ := json.Marshal(body)
+	return reply{status, string(b)}
+}
+
+func refusal(status int, code string, more fields) reply {
+	e := fields{"code": code, "message": "Refused with " + code + "."}
+	for k, v := range more {
+		e[k] = v
 	}
-	job, err := box.Exec(ctx, "cmd", heaven.SandboxChange{})
-	if !errors.As(err, &api) || api.OperationID != "j" || job.Job != "j" {
-		t.Fatal(job, err)
+	return answer(status, fields{"error": e}, nil)
+}
+
+func sandbox(state string, more fields) reply {
+	return answer(200, fields{"sandbox": "s", "name": "web", "state": state, "reason": nil, "run": "r", "labels": fields{}, "created_at": "2026-12-21T17:20:04Z", "stop_at": nil, "cost": nil}, more)
+}
+
+func job(state string, more fields) reply {
+	body := fields{"sandbox": "s", "job": "j", "state": state, "reason": nil, "exit_code": nil, "stdout": "", "stderr": "", "encoding": "utf-8", "next": "0.0"}
+	if state == "finished" {
+		body["exit_code"] = 0
 	}
-	result, err := box.Result(ctx, api.OperationID)
-	if err != nil || result.ExitCode == nil || *result.ExitCode != 7 {
-		t.Fatal(result, err)
+	return answer(200, body, more)
+}
+
+func lines(requests []seen) (out []string) {
+	for _, r := range requests {
+		out = append(out, r.line())
 	}
-	list, err := c.ListSandboxes(ctx)
-	if err != nil || len(list) != 1 || list[0].CreatedAt != created || list[0].Persistence != "files" {
-		t.Fatal(list, err)
+	return out
+}
+
+func same(t *testing.T, got, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
 	}
 }
 
-func TestSandboxSnapshot(t *testing.T) {
-	c, hits := record(t, func(h hit) (int, string) {
-		switch h.Method + " " + h.Path {
-		case "GET /v1/sandboxes/s":
-			return 200, savedBox("memory")
-		case "POST /v1/sandboxes":
-			return 200, `{"sandbox":"child","phase":"running"}`
-		case "POST /v1/sandboxes/s/snapshots", "GET /v1/snapshots":
-			return 200, `{"snapshots":[{"snapshot":"base","phase":"ready"}]}`
-		case "DELETE /v1/snapshots/base":
-			return 200, `{"snapshots":[{"snapshot":"base","phase":"deleted"}]}`
-		}
-		return 404, "{}"
-	})
-	ctx := context.Background()
-	source, err := c.GetSandbox(ctx, "s")
-	if err != nil {
-		t.Fatal(err)
+func apiError(t *testing.T, err error) heaven.APIError {
+	t.Helper()
+	var e *heaven.APIError
+	if !errors.As(err, &e) {
+		t.Fatalf("not an APIError: %v", err)
 	}
-	saved, err := source.Snapshot(ctx, "base", "save")
-	if err != nil || saved.Snapshot != "base" {
-		t.Fatal(err, saved)
-	}
-	items, err := c.ListSandboxSnapshots(ctx)
-	if err != nil || len(items) != 1 || items[0] != saved {
-		t.Fatal(err, items)
-	}
-	child, err := c.CreateSandbox(ctx, heaven.SandboxOptions{Snapshot: "base"})
-	if err != nil || child.ID != "child" {
-		t.Fatal(err, child)
-	}
-	deleted, err := c.DeleteSandboxSnapshot(ctx, "base", "remove")
-	if err != nil || deleted.Phase != "deleted" {
-		t.Fatal(err, deleted)
-	}
-	got := hits()
-	if got[1] != (hit{"POST", "/v1/sandboxes/s/snapshots", "", "save", "application/json", `{"snapshot":"base","source_ticket":"t"}`}) || got[3].Body != `{"snapshot":"base"}` || got[4].Body != "" {
-		t.Fatal(got)
-	}
+	return *e
 }
 
-func TestSandboxFork(t *testing.T) {
-	c, hits := record(t, func(h hit) (int, string) {
-		if h.Method == "GET" {
-			return 200, savedBox("files")
-		}
-		return 200, `{"sandbox":"copy","ticket":"u","phase":"running"}`
-	})
-	ctx := context.Background()
-	source, err := c.GetSandbox(ctx, "s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	child, err := source.Fork(ctx, heaven.SandboxForkOptions{Name: "child", RequestID: "op"})
-	if err != nil || child.ID != "copy" || source.ID != "s" {
-		t.Fatal(child, err)
-	}
-	if got := hits(); len(got) != 2 || got[1] != (hit{"POST", "/v1/sandboxes/s/fork", "", "op", "application/json", `{"name":"child","source_ticket":"t"}`}) {
-		t.Fatalf("fork request: %+v", got)
-	}
-}
-
-func TestSandboxLifecycleRoutes(t *testing.T) {
-	c, hits := record(t, func(h hit) (int, string) {
-		switch h.Method + " " + h.Path {
-		case "GET /v1/sandboxes/s":
-			return 200, `{"sandbox":"s","ticket":"t","phase":"suspended","persistence":"memory"}`
-		case "POST /v1/sandboxes/s/stop":
-			return 200, savedBox("files")
-		case "POST /v1/sandboxes/s/suspend":
-			return 200, savedBox("memory")
-		case "POST /v1/sandboxes/s/start", "POST /v1/sandboxes/s/resume":
-			return 200, runningBox
-		case "DELETE /v1/sandboxes/s":
-			return 200, closedBox
-		}
-		t.Error(h)
-		return 404, `{"error":"no route","code":"not_found"}`
-	})
-	ctx := context.Background()
-	box, err := c.GetSandbox(ctx, "s")
-	if err != nil || box.Phase != "suspended" || box.Persistence != "memory" {
-		t.Fatal(box, err)
-	}
-	steps := []func() (heaven.Sandbox, error){
-		func() (heaven.Sandbox, error) { return box.Stop(ctx, heaven.SandboxChange{RequestID: "k-stop"}) },
-		func() (heaven.Sandbox, error) { return box.Suspend(ctx, heaven.SandboxChange{RequestID: "k-suspend"}) },
-		func() (heaven.Sandbox, error) {
-			return box.Start(ctx, heaven.SandboxOptions{Name: "ignored", Size: "small", Seconds: 60, RequestID: "k-start"})
-		},
-		func() (heaven.Sandbox, error) { return box.Resume(ctx, heaven.SandboxOptions{RequestID: "k-resume"}) },
-		func() (heaven.Sandbox, error) { return box.Delete(ctx, heaven.SandboxChange{RequestID: "k-delete"}) },
-		func() (heaven.Sandbox, error) { return box.Destroy(ctx, heaven.SandboxChange{RequestID: "k-destroy"}) },
-	}
-	for i, step := range steps {
-		if got, err := step(); err != nil || got.ID != "s" {
-			t.Fatal(i, got, err)
-		}
-	}
-	// Each change is one keyed request on its own path, with no action,
-	// ticket or ID repeated in the body. Delete sends no body.
-	want := []hit{
-		{"GET", "/v1/sandboxes/s", "", "", "", ""},
-		{"POST", "/v1/sandboxes/s/stop", "", "k-stop", "application/json", "{}"},
-		{"POST", "/v1/sandboxes/s/suspend", "", "k-suspend", "application/json", "{}"},
-		{"POST", "/v1/sandboxes/s/start", "", "k-start", "application/json", `{"size":"small","seconds":60}`},
-		{"POST", "/v1/sandboxes/s/resume", "", "k-resume", "application/json", "{}"},
-		{"DELETE", "/v1/sandboxes/s", "", "k-delete", "", ""},
-		{"DELETE", "/v1/sandboxes/s", "", "k-destroy", "", ""},
-	}
-	if got := hits(); !slices.Equal(got, want) {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-func TestSandboxDeleteRetriesExactly(t *testing.T) {
-	var dropped atomic.Bool
-	var keys []string
-	var mu sync.Mutex
-	c := client(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/sandboxes/s":
-			fmt.Fprint(w, runningBox)
-			return
-		case "DELETE /v1/sandboxes/s":
-		default:
-			t.Error(r.Method, r.URL.Path)
-		}
-		mu.Lock()
-		keys = append(keys, r.Header.Get("Idempotency-Key"))
-		mu.Unlock()
-		if dropped.CompareAndSwap(false, true) {
-			conn, _, err := w.(http.Hijacker).Hijack()
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			conn.Close()
-			return
-		}
-		fmt.Fprint(w, closedBox)
-	})
-	ctx := context.Background()
-	box, err := c.GetSandbox(ctx, "s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The lost reply is sent again once, to the same path with the same key.
-	if _, err := box.Delete(ctx, heaven.SandboxChange{}); err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-		t.Fatal(keys)
-	}
-}
-
-func TestSandboxSaveDiscrimination(t *testing.T) {
-	for _, tc := range []struct {
-		name, route, reply string
-		ok                 bool
+func TestRetries(t *testing.T) {
+	for name, c := range map[string]struct {
+		reply reply
+		asked time.Duration
 	}{
-		{"stop saved files", "stop", savedBox("files"), true},
-		{"stop saved memory", "stop", savedBox("memory"), false},
-		{"stop without persistence", "stop", `{"sandbox":"s","ticket":"t","phase":"closed","outcome":"suspended"}`, false},
-		{"suspend saved memory", "suspend", savedBox("memory"), true},
-		{"suspend fell back to files", "suspend", savedBox("files"), false},
-		{"suspend without persistence", "suspend", `{"sandbox":"s","ticket":"t","phase":"closed","outcome":"suspended"}`, false},
-		{"suspend destroyed", "suspend", closedBox, false},
-		{"suspend phase only", "suspend", `{"sandbox":"s","ticket":"t","phase":"suspended","persistence":"memory"}`, false},
+		"busy sandbox":    {refusal(409, "sandbox_busy", fields{"retry_after_seconds": 1}), time.Second},
+		"restart":         {refusal(503, "unavailable", fields{"retry_after_seconds": 2}), 2 * time.Second},
+		"too many starts": {refusal(429, "too_many_starts", fields{"retry_after_seconds": 60, "limit": 60}), time.Minute},
+		"proxy":           {reply{502, "<html>Bad gateway</html>"}, 0},
+		"lost connection": {reply{}, 0},
+		"cut short":       {reply{200, `{"sandbox":"s"`}, 0},
+		"timeout":         {hang, time.Minute},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// The change is accepted, then completes on the ticket.
-			c, hits := record(t, func(h hit) (int, string) {
-				switch h.Method + " " + h.Path {
-				case "GET /v1/sandboxes/s":
-					return 200, runningBox
-				case "POST /v1/sandboxes/s/" + tc.route:
-					return 202, queuedBox
-				case "GET /v1/sandbox-tickets/t":
-					return 200, tc.reply
+		t.Run(name, func(t *testing.T) {
+			withClock(t, func(t *testing.T) {
+				if clockSlop > 0 {
+					t.Skip("takes real time before Go 1.25")
 				}
-				t.Error(h)
-				return 404, `{"error":"no route","code":"not_found"}`
+				failures := 3
+				var f *fake
+				f = serve(t, func(seen) reply {
+					if len(f.seen) <= failures {
+						return c.reply
+					}
+					return sandbox("running", nil)
+				})
+				if box, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{Name: "web"}); err != nil || box.State != "running" {
+					t.Fatal(box, err)
+				}
+				same(t, len(f.seen), 4)
+				for i, step := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second} {
+					before, r := f.seen[i], f.seen[i+1]
+					if waited := r.At.Sub(before.At) - c.asked; waited < step/2 || waited > step*3/2 {
+						t.Errorf("wait %d was %v", i+1, waited)
+					}
+					if r.Key == "" || r.Key != before.Key || r.Body != before.Body || r.Body != `{"name":"web"}` {
+						t.Error("sent another request", r)
+					}
+				}
+				failures, f.seen = 100, nil
+				_, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{IdempotencyKey: "mine"})
+				same(t, apiError(t, err).IdempotencyKey, "mine")
+				same(t, len(f.seen), 4)
 			})
-			ctx := context.Background()
-			box, err := c.GetSandbox(ctx, "s")
-			if err != nil {
-				t.Fatal(err)
-			}
-			opts := heaven.SandboxChange{RequestID: "k"}
-			if tc.route == "stop" {
-				box, err = box.Stop(ctx, opts)
-			} else {
-				box, err = box.Suspend(ctx, opts)
-			}
-			var api *heaven.APIError
-			if tc.ok != (err == nil) {
-				t.Fatal(box, err)
-			}
-			if !tc.ok && (!errors.As(err, &api) || api.Kind != "sandbox_failed" || api.OperationID != "t" || !strings.Contains(api.Message, "ticket t")) {
-				t.Fatal(err)
-			}
-			// The failed wait still returns the finished snapshot, and no
-			// second change was sent.
-			if box.Ticket != "t" || box.Pending {
-				t.Fatal(box)
-			}
-			posts := 0
-			for _, h := range hits() {
-				if h.Method != "GET" {
-					posts++
-				}
-			}
-			if posts != 1 {
-				t.Fatal(hits())
-			}
 		})
 	}
 }
 
-func TestSandboxDetachedChanges(t *testing.T) {
-	var reads atomic.Int32
-	c, hits := record(t, func(h hit) (int, string) {
-		switch h.Method + " " + h.Path {
-		case "GET /v1/sandboxes/s":
-			return 200, runningBox
-		case "POST /v1/sandboxes/s/suspend", "POST /v1/sandboxes/s/resume", "DELETE /v1/sandboxes/s":
-			return 202, queuedBox
-		case "GET /v1/sandbox-tickets/t":
-			if reads.Add(1) == 1 {
-				return 200, `{"sandbox":"s","ticket":"t","phase":"saving","pending":true}`
-			}
-			return 200, savedBox("memory")
+func TestRefusalsKeepTheirDetails(t *testing.T) {
+	for _, c := range []struct {
+		reply reply
+		ok    func(heaven.APIError) bool
+	}{
+		{refusal(402, "insufficient_credit", fields{"missing_micros": 10_000}), func(e heaven.APIError) bool { return e.Status == 402 && e.MissingMicros == 10_000 }},
+		{refusal(403, "permission_missing", fields{"permission": "create"}), func(e heaven.APIError) bool { return e.Code == "permission_missing" && e.Permission == "create" }},
+		{refusal(409, "wrong_state", fields{"state": "paused", "run": "r"}), func(e heaven.APIError) bool { return e.State == "paused" && e.Run == "r" }},
+		{refusal(503, "unavailable", fields{"retry_after_seconds": 61}), func(e heaven.APIError) bool { return e.RetryAfterSeconds == 61 }},
+		{reply{403, "<html>Blocked</html>"}, func(e heaven.APIError) bool { return e.Code == "no_answer" && e.Status == 403 }},
+	} {
+		f := script(t, c.reply)
+		_, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{})
+		if e := apiError(t, err); !c.ok(e) || len(f.seen) != 1 {
+			t.Errorf("%+v after %d requests", e, len(f.seen))
 		}
-		t.Error(h)
-		return 404, `{"error":"no route","code":"not_found"}`
-	})
-	ctx := context.Background()
-	box, err := c.GetSandbox(ctx, "s")
+	}
+	once, err := heaven.New(heaven.Config{APIKey: "test-only", BaseURL: "http://localhost", MaxRetries: -1, Transport: script(t, reply{})})
 	if err != nil {
 		t.Fatal(err)
 	}
-	accepted, err := box.Suspend(ctx, heaven.SandboxChange{Detached: true})
-	if err != nil || !accepted.Pending || accepted.Ticket != "t" || reads.Load() != 0 {
-		t.Fatal(accepted, err)
+	_, err = once.ListSandboxes(context.Background(), heaven.SandboxListOptions{})
+	same(t, err.Error(), "heaven: The connection to Heaven failed. Try again in a moment.")
+}
+
+func TestCreateWaitsForItsOwnRun(t *testing.T) {
+	withClock(t, func(t *testing.T) {
+		f := script(t, sandbox("queued", fields{"run": "r1"}), sandbox("starting", fields{"run": "r1"}), sandbox("running", fields{"run": "r1"}))
+		never := 0
+		box, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{Name: "web", Size: "small", StopAfterSeconds: 60, IdleTimeoutSeconds: &never,
+			Labels: map[string]string{"team": "web"}, BudgetMicros: 5, Outbound: "off", IdempotencyKey: "k"})
+		if err != nil || box.State != "running" || !box.CreatedAt.Equal(time.Date(2026, 12, 21, 17, 20, 4, 0, time.UTC)) || box.StopAt != nil {
+			t.Fatal(box, err)
+		}
+		same(t, f.seen[0].Body, `{"name":"web","size":"small","stop_after_seconds":60,"idle_timeout_seconds":0,"labels":{"team":"web"},"budget_micros":5,"outbound":"off"}`)
+		same(t, f.seen[0].Key, "k")
+		same(t, lines(f.seen), []string{"POST /v2/sandboxes", "GET /v2/runs/r1?wait_seconds=20", "GET /v2/runs/r1?wait_seconds=20"})
+	})
+}
+
+func TestUpdateSendsOnlyWhatChanges(t *testing.T) {
+	never := 0
+	f := script(t, sandbox("running", nil), sandbox("running", fields{"idle_timeout_seconds": 0}))
+	box, err := f.GetSandbox(context.Background(), "s")
+	if err == nil {
+		box, err = box.Update(context.Background(), heaven.SandboxTimers{IdleTimeoutSeconds: &never, IdempotencyKey: "k"})
 	}
-	for _, detach := range []func() (heaven.Sandbox, error){
-		func() (heaven.Sandbox, error) { return box.Resume(ctx, heaven.SandboxOptions{Detached: true}) },
-		func() (heaven.Sandbox, error) { return box.Delete(ctx, heaven.SandboxChange{Detached: true}) },
+	if err != nil || *box.IdleTimeoutSeconds != 0 {
+		t.Fatal(box, err)
+	}
+	same(t, f.seen[1].line()+" "+f.seen[1].Key+" "+f.seen[1].Body, `PATCH /v2/sandboxes/s k {"idle_timeout_seconds":0}`)
+}
+
+// A sandbox that does not start must not start later with nobody to use it.
+func TestCreateLeavesNothingBehind(t *testing.T) {
+	never := func(heaven.Sandbox) error { t.Error("it never ran"); return nil }
+	for name, c := range map[string]struct {
+		read reply
+		ok   func(error) bool
+	}{
+		"time": {sandbox("queued", nil), func(err error) bool {
+			return errors.Is(err, context.DeadlineExceeded) && strings.Contains(err.Error(), "so it was deleted")
+		}},
+		"refused read": {refusal(403, "permission_missing", nil), func(err error) bool { return apiError(t, err).Run == "r" }},
 	} {
-		if got, err := detach(); err != nil || !got.Pending {
-			t.Fatal(got, err)
+		withClock(t, func(t *testing.T) {
+			f := serve(t, func(r seen) reply {
+				switch r.Method {
+				case "GET":
+					return c.read
+				case "DELETE":
+					return sandbox("deleted", nil)
+				}
+				return sandbox("queued", nil)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			if err := f.WithSandbox(ctx, heaven.SandboxOptions{}, never); !c.ok(err) {
+				t.Error(name, err)
+			}
+			same(t, f.seen[len(f.seen)-1].line(), "DELETE /v2/sandboxes/s")
+		})
+	}
+
+	t.Run("cancelled during the request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		f := serve(t, func(r seen) reply {
+			cancel()
+			if r.Method == "DELETE" {
+				return sandbox("deleted", nil)
+			}
+			return sandbox("running", nil)
+		})
+		if _, err := f.CreateSandbox(ctx, heaven.SandboxOptions{}); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
 		}
-	}
-	if reads.Load() != 0 {
-		t.Fatal("a detached change waited")
-	}
-	// A timed-out wait keeps the handle, and a later wait still checks
-	// that memory was saved.
-	expired, cancel := context.WithCancel(ctx)
-	cancel()
-	held, err := accepted.Wait(expired)
-	if !errors.Is(err, context.Canceled) || held.Ticket != "t" || !held.Pending {
-		t.Fatal(held, err)
-	}
-	done, err := held.Wait(ctx)
-	if err != nil || done.Persistence != "memory" || reads.Load() != 2 {
-		t.Fatal(done, err)
-	}
-	// Suspend, resume and delete were each sent once, and waiting only read.
-	changes := 0
-	for _, h := range hits() {
-		if h.Method != "GET" {
-			changes++
+		same(t, lines(f.seen), []string{"POST /v2/sandboxes", "DELETE /v2/sandboxes/s"})
+	})
+
+	t.Run("cannot delete", func(t *testing.T) {
+		f := script(t, sandbox("queued", nil), refusal(403, "permission_missing", nil), refusal(403, "permission_missing", nil))
+		_, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{})
+		if e := apiError(t, err); e.Code != "cleanup_failed" || e.Run != "r" || !strings.HasPrefix(e.Message, "Sandbox s did not start, and deleting it failed.") {
+			t.Fatal(err)
 		}
+	})
+
+	t.Run("nothing to delete", func(t *testing.T) {
+		// A repeated request answers what became of the first one.
+		f := script(t, sandbox("stopped", fields{"reason": fields{"code": "idle", "message": "Nothing used it."}}))
+		_, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{IdempotencyKey: "k"})
+		same(t, apiError(t, err).Message, "Sandbox s is stopped, not running. Nothing used it.")
+		same(t, len(f.seen), 1)
+		f = script(t, sandbox("queued", nil), sandbox("failed", nil))
+		_, err = f.CreateSandbox(context.Background(), heaven.SandboxOptions{})
+		same(t, apiError(t, err).State, "failed")
+		same(t, len(f.seen), 2)
+		f = script(t, sandbox("queued", nil))
+		if box, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{Detached: true}); err != nil || box.State != "queued" || len(f.seen) != 1 {
+			t.Fatal(box, err)
+		}
+	})
+}
+
+func TestWithSandboxDeletesAfterAFailure(t *testing.T) {
+	f := script(t, sandbox("running", nil), sandbox("deleted", nil))
+	failed := errors.New("callback")
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := f.WithSandbox(ctx, heaven.SandboxOptions{}, func(heaven.Sandbox) error { cancel(); return failed }); !errors.Is(err, failed) {
+		t.Fatal(err)
 	}
-	if changes != 3 {
-		t.Fatal(hits())
+	same(t, lines(f.seen), []string{"POST /v2/sandboxes", "DELETE /v2/sandboxes/s?wait_seconds=20"})
+}
+
+func TestEachChangeEndsInItsOwnState(t *testing.T) {
+	for _, c := range []struct {
+		action, goal, body string
+		change             func(heaven.Sandbox) (heaven.Sandbox, error)
+	}{
+		{"start", "running", `{"stop_after_seconds":60,"discard_memory":true}`, func(s heaven.Sandbox) (heaven.Sandbox, error) {
+			return s.Start(context.Background(), heaven.SandboxStartOptions{StopAfterSeconds: 60, DiscardMemory: true})
+		}},
+		{"stop", "stopped", `{}`, func(s heaven.Sandbox) (heaven.Sandbox, error) {
+			return s.Stop(context.Background(), heaven.SandboxChange{})
+		}},
+		{"pause", "paused", `{}`, func(s heaven.Sandbox) (heaven.Sandbox, error) {
+			return s.Pause(context.Background(), heaven.SandboxChange{})
+		}},
+		{"resume", "running", `{}`, func(s heaven.Sandbox) (heaven.Sandbox, error) {
+			return s.Resume(context.Background(), heaven.SandboxStartOptions{})
+		}},
+		{"fork", "running", `{"name":"copy","source_run":"r"}`, func(s heaven.Sandbox) (heaven.Sandbox, error) {
+			return s.Fork(context.Background(), heaven.SandboxForkOptions{Name: "copy"})
+		}},
+	} {
+		f := script(t, sandbox("stopped", nil), sandbox(c.goal, nil),
+			sandbox("failed", fields{"reason": fields{"code": "start_failed", "message": "Heaven could not start it."}}))
+		box, err := f.GetSandbox(context.Background(), "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done, err := c.change(box); err != nil || done.State != c.goal {
+			t.Fatal(c.action, done, err)
+		}
+		same(t, []string{f.seen[1].line(), f.seen[1].Body}, []string{"POST /v2/sandboxes/s/" + c.action, c.body})
+		last, err := c.change(box)
+		same(t, apiError(t, err).Message, "Sandbox s is failed, not "+c.goal+". Heaven could not start it.")
+		same(t, last.Reason.Code, "start_failed")
+	}
+	f := script(t, sandbox("failed", nil), sandbox("failed", nil))
+	box, _ := f.GetSandbox(context.Background(), "s")
+	if _, err := box.Delete(context.Background(), heaven.SandboxChange{}); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestSandboxPathSegments(t *testing.T) {
-	c := client(t, func(w http.ResponseWriter, r *http.Request) {
-		t.Error("sent", r.Method, r.URL.String())
+func TestExecWaitsForAsLongAsTheCommandRuns(t *testing.T) {
+	withClock(t, func(t *testing.T) {
+		if clockSlop > 0 {
+			t.Skip("takes real time before Go 1.25")
+		}
+		began := time.Now()
+		var f *fake
+		f = serve(t, func(r seen) reply {
+			switch {
+			case r.Path == "/v2/sandboxes/s":
+				return sandbox("running", nil)
+			case len(f.seen) == 2:
+				return reply{} // The command runs, but the answer is lost.
+			}
+			time.Sleep(20 * time.Second) // Held for as long as it was asked to.
+			if len(f.seen) < 40 {
+				return job("running", nil)
+			}
+			return job("finished", fields{"exit_code": 7, "encoding": "base64", "stdout": "/w==", "stderr": "ZXJyCg=="})
+		})
+		box, err := f.GetSandbox(context.Background(), "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := box.Exec(context.Background(), "make", heaven.SandboxChange{IdempotencyKey: "j"})
+		if err != nil || result.ID != "j" || *result.ExitCode != 7 || result.Stdout != "\xff" || result.Stderr != "err\n" {
+			t.Fatal(result, err)
+		}
+		if time.Since(began) < 10*time.Minute {
+			t.Fatal("it gave up early")
+		}
+		for _, r := range f.seen[1:3] {
+			same(t, []string{r.line(), r.Body, r.Key}, []string{"POST /v2/sandboxes/s/exec", `{"command":"make","wait_seconds":20}`, "j"})
+		}
+		for _, r := range f.seen[3:] {
+			same(t, r.line(), "GET /v2/sandboxes/s/jobs/j?wait_seconds=20")
+		}
 	})
-	ctx := context.Background()
-	long := strings.Repeat("a", 65)
-	for _, id := range []string{"", "..", "a/b", "a%2Fb", "https://example.com/x", "a b", "a\nb", long, "é"} {
-		if _, err := c.GetSandbox(ctx, id); err == nil {
-			t.Error("GetSandbox accepted", id)
+}
+
+func TestDeadlineEndsOnlyTheWait(t *testing.T) {
+	withClock(t, func(t *testing.T) {
+		f := serve(t, func(r seen) reply {
+			if r.Path == "/v2/sandboxes/s" {
+				return sandbox("running", nil)
+			}
+			return job("running", nil)
+		})
+		box, err := f.GetSandbox(context.Background(), "s")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := c.SandboxTicket(ctx, id); err == nil {
-			t.Error("SandboxTicket accepted", id)
+		const limit = 3500 * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		end, _ := ctx.Deadline()
+		last, err := box.Exec(ctx, "sleep 9", heaven.SandboxChange{})
+		if err != context.DeadlineExceeded || last.State != "running" || time.Since(end) > clockSlop {
+			t.Fatal(last, err, time.Since(end))
 		}
-		box := heaven.Sandbox{ID: id, Ticket: id}
-		if _, err := box.Cancel(ctx, ""); err == nil {
-			t.Error("Cancel accepted", id)
+		if !strings.Contains(f.seen[1].Body, `"wait_seconds":2`) {
+			t.Error(f.seen[1].Body)
 		}
-		if _, err := box.Stop(ctx, heaven.SandboxChange{}); err == nil {
-			t.Error("Stop accepted", id)
+		for i, r := range f.seen[2:] {
+			if r.At.Sub(f.seen[i+1].At) < 250*time.Millisecond {
+				t.Error("polled too fast")
+			}
+			var hold int
+			fmt.Sscanf(r.Query, "wait_seconds=%d", &hold)
+			if hold > 0 && r.At.Add(time.Duration(hold+1)*time.Second).After(end) || r.Method != "GET" {
+				t.Error("a read could not end in time", r)
+			}
 		}
-		if _, err := box.Delete(ctx, heaven.SandboxChange{}); err == nil {
-			t.Error("Delete accepted", id)
+	})
+}
+
+func TestCommandWithoutResult(t *testing.T) {
+	f := script(t, sandbox("running", nil), job("unknown", fields{"reason": fields{"code": "result_lost", "message": "Heaven lost the result of this command."}}),
+		job("running", nil), refusal(403, "permission_missing", nil))
+	box, _ := f.GetSandbox(context.Background(), "s")
+	_, err := box.Exec(context.Background(), "make", heaven.SandboxChange{})
+	e := apiError(t, err)
+	same(t, []string{e.Code, e.Job, e.State, e.Message}, []string{"job_failed", "j", "unknown", "Command j has no exit code. Heaven lost the result of this command."})
+	_, err = box.Exec(context.Background(), "make", heaven.SandboxChange{})
+	same(t, apiError(t, err).Job, "j")
+}
+
+func TestListReadsEveryPage(t *testing.T) {
+	page := func(id string, next any) reply {
+		return reply{200, fmt.Sprintf(`{"sandboxes":[%s],"next_cursor":%s}`, sandbox("running", fields{"sandbox": id}).body, map[bool]string{true: `"more"`, false: "null"}[next != nil])}
+	}
+	f := script(t, page("a", "more"), page("b", nil), sandbox("stopped", fields{"sandbox": "b"}))
+	boxes, err := f.ListSandboxes(context.Background(), heaven.SandboxListOptions{States: []string{"running", "paused"}, Labels: map[string]string{"team": "web", "env": "test"}})
+	if err != nil || len(boxes) != 2 || boxes[0].ID != "a" || boxes[1].ID != "b" {
+		t.Fatal(boxes, err)
+	}
+	const filters = "label=env%3Atest%2Cteam%3Aweb&limit=200&state=running%2Cpaused"
+	same(t, lines(f.seen), []string{"GET /v2/sandboxes?" + filters, "GET /v2/sandboxes?cursor=more&" + filters})
+	if _, err := boxes[1].Stop(context.Background(), heaven.SandboxChange{}); err != nil {
+		t.Fatal("a listed sandbox cannot be used", err)
+	}
+}
+
+func TestSnapshotWaitsForTheSave(t *testing.T) {
+	withClock(t, func(t *testing.T) {
+		if clockSlop > 0 {
+			t.Skip("takes real time before Go 1.25")
 		}
-		if _, err := box.ReadFile(ctx, "/etc/hostname"); err == nil {
-			t.Error("ReadFile accepted", id)
+		uploads := 9
+		f := serve(t, func(r seen) reply {
+			switch {
+			case r.Path == "/v2/runs/r":
+				return sandbox("stopped", nil)
+			case r.Method == "GET":
+				return sandbox("running", nil)
+			case !strings.HasSuffix(r.Path, "/snapshots"):
+				return sandbox("stopping", nil)
+			case uploads == 0:
+				return reply{200, `{"snapshot":"base","state":"ready","created_at":"2026-12-21T17:20:04Z"}`}
+			}
+			uploads--
+			return refusal(409, "snapshot_uploading", fields{"retry_after_seconds": 1})
+		})
+		box, _ := f.GetSandbox(context.Background(), "s")
+		stopping, err := box.Stop(context.Background(), heaven.SandboxChange{Detached: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved, err := stopping.Snapshot(context.Background(), "base", "pin"); err != nil || saved.State != "ready" {
+			t.Fatal(saved, err)
+		}
+		for _, r := range f.seen[3:] {
+			same(t, []string{r.Body, r.Key}, []string{`{"snapshot":"base","source_run":"r"}`, "pin"})
+		}
+		uploads = 1000
+		if _, err := stopping.Snapshot(context.Background(), "slow", ""); err != context.DeadlineExceeded {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestFilesTransfersAndPreviews(t *testing.T) {
+	f := script(t, sandbox("running", nil), reply{200, `{"bytes":1}`}, reply{200, "\x00hi"}, reply{200, `{"run":"r","size":2,"offset":2,"data":"/wA="}`},
+		reply{200, `{"name":"p","revision":1,"expires_at":"2026-12-21T17:20:04Z"}`}, reply{200, `{"withdrawn":true}`})
+	box, _ := f.GetSandbox(context.Background(), "s")
+	const path = "/a b&path=/etc?x#y"
+	if n, err := box.WriteFile(context.Background(), path, []byte{255}, ""); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	same(t, []string{f.seen[1].Body, f.seen[1].Query, f.seen[1].Type}, []string{"\xff", "path=%2Fa+b%26path%3D%2Fetc%3Fx%23y", "application/octet-stream"})
+	if data, err := box.ReadFile(context.Background(), path); !bytes.Equal(data, []byte("\x00hi")) || err != nil {
+		t.Fatal(data, err)
+	}
+	step := heaven.SandboxTransfer{ID: "t", Path: "/work/a", Direction: "download", Step: "chunk"}
+	if out, err := box.Transfer(context.Background(), step, "r", []byte{1}); err != nil || !bytes.Equal(out.Data, []byte{255, 0}) {
+		t.Fatal(out, err)
+	}
+	same(t, f.seen[3].Body, `{"data":"AQ==","run":"r","transfer":{"id":"t","path":"/work/a","direction":"download","step":"chunk"}}`)
+	preview, err := box.Preview(context.Background(), 3000, heaven.PreviewOptions{Visibility: "link", ExpiresInSeconds: 60})
+	if err != nil || preview.ExpiresAt == nil {
+		t.Fatal(preview, err)
+	}
+	same(t, f.seen[4].Body, `{"expires_in_seconds":60,"port":3000,"visibility":"link"}`)
+	if ok, err := box.Withdraw(context.Background(), preview.Name, preview.Revision, ""); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	same(t, f.seen[5].line(), "POST /v2/sandboxes/s/previews/withdraw")
+}
+
+func TestPathSegments(t *testing.T) {
+	f := serve(t, func(seen) reply { return sandbox("running", nil) })
+	box, _ := f.GetSandbox(context.Background(), "s")
+	for _, bad := range []string{"", "../x", "a/b", "..", "https://evil.example", "a?b", "a#b", "a%2fb", "é", strings.Repeat("x", 65), "a\n"} {
+		_, err := f.GetSandbox(context.Background(), bad)
+		_, run := f.GetRun(context.Background(), bad)
+		_, snapshot := f.DeleteSandboxSnapshot(context.Background(), bad, "")
+		_, result := box.Result(context.Background(), bad)
+		_, logs := box.Logs(context.Background(), bad, "")
+		errs := []error{err, run, snapshot, result, logs}
+		if bad != "" {
+			_, exec := box.Exec(context.Background(), "true", heaven.SandboxChange{IdempotencyKey: bad})
+			errs = append(errs, exec)
+		}
+		if slices.Contains(errs, nil) {
+			t.Errorf("sent %q", bad)
 		}
 	}
-	box := heaven.Sandbox{ID: "s"}
-	for _, job := range []string{"..", "j/logs", long} {
-		if _, err := box.Result(ctx, job); err == nil {
-			t.Error("Result accepted", job)
-		}
-		if _, err := box.Logs(ctx, job, 0); err == nil {
-			t.Error("Logs accepted", job)
-		}
-		if _, err := box.Exec(ctx, "true", heaven.SandboxChange{RequestID: job}); err == nil {
-			t.Error("Exec accepted job", job)
-		}
-	}
+	same(t, len(f.seen), 1)
 }

@@ -15,25 +15,17 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	err = client.WithSandbox(ctx, heaven.SandboxOptions{Seconds: 60}, func(box heaven.Sandbox) error {
-		job, err := box.Exec(ctx, "uname -s", heaven.SandboxChange{Detached: true})
+	err = client.WithSandbox(ctx, heaven.SandboxOptions{}, func(box heaven.Sandbox) error {
+		job, err := box.Exec(ctx, "uname -s", heaven.SandboxChange{})
 		if err != nil {
 			return err
 		}
-		result, err := box.Result(ctx, job.Job)
-		if err != nil {
-			return err
+		if *job.ExitCode != 0 {
+			return fmt.Errorf("uname exited with %d: %s", *job.ExitCode, job.Stderr)
 		}
-		result, err = result.Wait(ctx)
-		if err != nil {
-			return err
-		}
-		if *result.ExitCode != 0 {
-			return fmt.Errorf("uname exited with %d", *result.ExitCode)
-		}
-		fmt.Print(result.Text())
+		fmt.Print(job.Stdout)
 		return nil
 	})
 	if err != nil {

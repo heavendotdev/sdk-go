@@ -2,238 +2,352 @@ package heaven
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 )
 
 const (
-	sandboxesPath = "/v1/sandboxes"
-	snapshotsPath = "/v1/snapshots"
-	ticketsPath   = "/v1/sandbox-tickets/"
-	projectPath   = "/v1/project/"
-	walletPath    = projectPath + "wallet"
+	sandboxesPath = "/v2/sandboxes"
+	runsPath      = "/v2/runs/"
+	snapshotsPath = "/v2/snapshots"
 )
 
-// sandboxRoute reports whether a path answers with bare JSON and problem errors.
-func sandboxRoute(path string) bool {
-	return path == snapshotsPath || strings.HasPrefix(path, snapshotsPath+"/") || path == sandboxesPath || strings.HasPrefix(path, sandboxesPath+"/") || strings.HasPrefix(path, ticketsPath) || path == walletPath
-}
-
-// IDs, names, tickets and jobs are the only values placed in a path.
+// IDs, names, runs and jobs are the only values placed in a path.
 var segmentPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 func segment(what, value string) error {
 	if !segmentPattern.MatchString(value) {
-		return fmt.Errorf("heaven: invalid sandbox %s %q: use 1 to 64 letters, digits, dashes or underscores", what, value)
+		return fmt.Errorf("heaven: the %s %q is not 1 to 64 letters, digits, dashes or underscores. Nothing was sent", what, value)
 	}
 	return nil
 }
 
-// Sandbox is a status snapshot. Keep ID and Ticket for reconnecting.
-// Numeric timestamps are Unix nanoseconds. A wait returns a new snapshot.
-// Persistence is "files" or "memory" when the sandbox is saved.
-type Sandbox struct {
-	ID                                                            string `json:"sandbox"`
-	Name, Ticket, Phase, Reason, Outcome, Checkpoint, Persistence string
-	CreatedAt                                                     string `json:"created_at,omitempty"` // RFC 3339 when listed
-	Pending                                                       bool
-	Enqueued, Expires, Deadline                                   int64
-	Usage                                                         struct{ Rate, Held, Charged, Elapsed int64 }
-	client                                                        *Client
-	expected                                                      string
+// SandboxReason says why something is in a state that you did not ask for.
+// Branch on Code and show Message.
+type SandboxReason struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
-// SandboxOptions sets optional creation fields. Start and Resume use only
-// Size and Seconds. Detached returns after acceptance. Reuse RequestID only
-// for an exact retry.
+// SandboxCost is what a run costs, in millionths of a US dollar.
+type SandboxCost struct {
+	PerHourMicros int64 `json:"per_hour_micros"`
+	SoFarMicros   int64 `json:"so_far_micros"`
+	Settled       bool  `json:"settled"` // The amount is final.
+}
+
+// Sandbox is a sandbox as it was when it was read. Every change returns a
+// new one. A time or value that is not known yet is nil.
+type Sandbox struct {
+	// ID never changes. The name of a deleted sandbox can be used again.
+	ID   string `json:"sandbox"`
+	Name string `json:"name"`
+	// State is "queued", "starting", "running", "pausing", "stopping",
+	// "deleting", "paused", "stopped", "deleted" or "failed".
+	State string `json:"state"`
+	// Reason says why it is in this state, if you did not ask for that.
+	Reason *SandboxReason `json:"reason"`
+	// Run is the current or last run. Each create, start, resume or fork
+	// begins a new one.
+	Run            string            `json:"run"`
+	Size           string            `json:"size"`
+	Nested         bool              `json:"nested"`
+	Template       string            `json:"template"`
+	TemplateDigest string            `json:"template_digest"`
+	Labels         map[string]string `json:"labels"`
+	// Protected means that a second copy of the save exists.
+	Protected          bool         `json:"protected"`
+	CreatedAt          time.Time    `json:"created_at"`
+	QueuedAt           *time.Time   `json:"queued_at"`
+	QueueExpiresAt     *time.Time   `json:"queue_expires_at"`
+	StartedAt          *time.Time   `json:"started_at"`
+	StoppedAt          *time.Time   `json:"stopped_at"`
+	StopAt             *time.Time   `json:"stop_at"`
+	IdleTimeoutSeconds *int64       `json:"idle_timeout_seconds"`
+	IdlePauseAt        *time.Time   `json:"idle_pause_at"`
+	Cost               *SandboxCost `json:"cost"`
+
+	client *Client
+	goal   string
+}
+
+// SandboxOptions sets optional creation fields.
 type SandboxOptions struct {
-	IdleSeconds    int    `json:"idle_seconds,omitempty"`
-	OnIdle         string `json:"on_idle,omitempty"`
-	Outbound       string `json:"outbound,omitempty"`
-	BudgetMicros   *int64 `json:"budget_micros,omitempty"`
-	Name           string `json:"name,omitempty"`
-	Size           string `json:"size,omitempty"`
-	Nested         bool   `json:"nested,omitempty"`
+	Name string `json:"name,omitempty"`
+	Size string `json:"size,omitempty"` // "small", "medium" or "large".
+	// Nested lets the sandbox run virtual machines. Its memory cannot be saved.
+	Nested bool `json:"nested,omitempty"`
+	// StopAfterSeconds stops the sandbox this long after it starts to run,
+	// and keeps its files. Zero means that it has no end time.
+	StopAfterSeconds int `json:"stop_after_seconds,omitempty"`
+	// IdleTimeoutSeconds pauses the sandbox after this long without use. A
+	// pointer to 0 means never. Nil means what the project is set to, which
+	// is never unless someone changed it.
+	IdleTimeoutSeconds *int `json:"idle_timeout_seconds,omitempty"`
+	// Labels are names and values to find the sandbox by.
+	Labels map[string]string `json:"labels,omitempty"`
+	// BudgetMicros is the most that all runs of this sandbox may cost
+	// together, in millionths of a US dollar. Zero means no limit.
+	BudgetMicros int64 `json:"budget_micros,omitempty"`
+	// Outbound is "off", "integrations" or the only hosts that the sandbox
+	// may reach, such as "domains:github.com,*.example.org".
+	Outbound string `json:"outbound,omitempty"`
+	// Snapshot is what to start from. It keeps its own size, mode and
+	// outbound limits.
 	Snapshot       string `json:"snapshot,omitempty"`
 	Template       string `json:"template,omitempty"`
 	TemplateDigest string `json:"template_digest,omitempty"`
-	Seconds        int    `json:"seconds,omitempty"`
+	// Detached returns as soon as Heaven has accepted the sandbox.
 	Detached       bool   `json:"-"`
-	RequestID      string `json:"-"`
+	IdempotencyKey string `json:"-"`
 }
 
-// SandboxChange selects a caller-supplied request ID and whether to detach.
+// SandboxChange holds the options of a change. Detached returns as soon as
+// Heaven has accepted it. Use an IdempotencyKey again only to repeat
+// exactly the same change.
 type SandboxChange struct {
-	RequestID string
-	Detached  bool
+	IdempotencyKey string
+	Detached       bool
 }
 
-// SandboxJob is the combined output and optional exit code of a command.
+// SandboxStartOptions holds the options of Start and Resume.
+type SandboxStartOptions struct {
+	StopAfterSeconds int `json:"stop_after_seconds,omitempty"`
+	// DiscardMemory lets Start start a paused sandbox from its files. Its
+	// saved programs are lost. Resume does not take it.
+	DiscardMemory  bool   `json:"discard_memory,omitempty"`
+	IdempotencyKey string `json:"-"`
+	Detached       bool   `json:"-"`
+}
+
+// SandboxTimers is when a sandbox pauses or stops by itself. A nil field
+// stays as it is.
+type SandboxTimers struct {
+	// IdleTimeoutSeconds pauses it after this long without use. A pointer to
+	// 0 means never. It stays with the sandbox.
+	IdleTimeoutSeconds *int `json:"idle_timeout_seconds,omitempty"`
+	// StopAfterSeconds stops it this long after it started to run and keeps
+	// its files. A pointer to 0 removes the end time. It holds for one run.
+	StopAfterSeconds *int   `json:"stop_after_seconds,omitempty"`
+	IdempotencyKey   string `json:"-"`
+}
+
+// SandboxForkOptions holds the options of Fork.
+type SandboxForkOptions struct {
+	Name             string
+	StopAfterSeconds int
+	IdempotencyKey   string
+	Detached         bool
+}
+
+// SandboxListOptions chooses sandboxes in one of the States that have all
+// of the Labels. Deleted ones are only listed when you ask for that state.
+type SandboxListOptions struct {
+	States []string
+	Labels map[string]string
+}
+
+// SandboxJob is a command as it was when it was read.
 type SandboxJob struct {
-	Sandbox, Job, Phase string
-	Pending             bool
-	Output              []byte
-	ExitCode            *int `json:"exit_code"`
-	client              *Client
+	ID      string `json:"job"`
+	Sandbox string `json:"sandbox"`
+	// State is "running", "finished", "cancelled" or "unknown", which means
+	// that Heaven lost the result. It never runs the command again.
+	State    string         `json:"state"`
+	Reason   *SandboxReason `json:"reason"`
+	ExitCode *int           `json:"exit_code"` // Set once the command has finished.
+	// Stdout and Stderr are what the command printed, byte for byte.
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Encoding  string `json:"encoding"`  // How the API sent the output. It is already decoded.
+	Truncated bool   `json:"truncated"` // The output was too long to keep, and its middle is missing.
+	Next      string `json:"next"`      // Pass it to Logs to read only what comes after this.
+	client    *Client
 }
 
-// SandboxLogs is one chunk of output. Continue at Next while Pending.
-type SandboxLogs struct {
-	Output   []byte
-	Next     int64
-	Pending  bool
-	ExitCode *int `json:"exit_code"`
-}
-
-// SandboxPreview describes a published port and revision.
+// SandboxPreview is a web address for a port of a sandbox. URL is for a
+// browser. For a private preview it is the page that signs people in first.
+// Origin is the app's own address, for a program that sends a project key in
+// the header Heaven-Api-Key.
 type SandboxPreview struct {
-	URL, Name, Visibility string
-	Port                  int
-	Revision              int64
+	Name       string     `json:"name"`
+	URL        string     `json:"url"`
+	Origin     string     `json:"origin"`
+	Port       int        `json:"port"`
+	Visibility string     `json:"visibility"`
+	Revision   int64      `json:"revision"`
+	Active     bool       `json:"active"`
+	Pending    bool       `json:"pending"`
+	ExpiresAt  *time.Time `json:"expires_at"`
 }
 
-// PreviewOptions defaults to private. ExpiresIn is in seconds for links.
+// PreviewOptions chooses who can open a preview: "private" (the default),
+// "link" or "public". ExpiresInSeconds is for a link.
 type PreviewOptions struct {
-	Visibility string
-	ExpiresIn  int
-	RequestID  string
+	Visibility       string
+	ExpiresInSeconds int
+	IdempotencyKey   string
 }
 
-// SandboxWallet reports project balances in microdollars.
-type SandboxWallet struct{ Cap, Funded, Held, Spent, Available int64 }
+// SandboxWallet is the project's credit, in millionths of a US dollar.
+type SandboxWallet struct {
+	CapMicros       *int64 `json:"cap_micros"` // Nil when the project has no spending cap.
+	FundedMicros    int64  `json:"funded_micros"`
+	HeldMicros      int64  `json:"held_micros"`
+	SpentMicros     int64  `json:"spent_micros"`
+	AvailableMicros int64  `json:"available_micros"`
+	Shared          bool   `json:"shared"` // Every project of the workspace spends the same credit.
+}
 
-func sandboxRead(path string, q url.Values) call {
+// SandboxSnapshot is a named copy of a sandbox's disk.
+type SandboxSnapshot struct {
+	Snapshot  string    `json:"snapshot"`
+	Sandbox   string    `json:"sandbox"`
+	SourceRun string    `json:"source_run"`
+	Size      string    `json:"size"`
+	Nested    bool      `json:"nested"`
+	State     string    `json:"state"` // "ready" or "deleted".
+	Bytes     int64     `json:"bytes"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SandboxProject is the project that the key belongs to. Actions lists what
+// the key may do in it.
+type SandboxProject struct {
+	Selected string `json:"selected"`
+	Project  struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		Role      string `json:"role"`
+		CapMicros *int64 `json:"cap_micros"` // Nil when the project has no spending cap.
+		// IdleTimeoutSeconds is what a new sandbox gets without one of its
+		// own. 0 means that it never pauses by itself.
+		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+	} `json:"project"`
+	Actions []string `json:"actions"`
+}
+
+// SandboxStorage is the save of a stopped or paused sandbox.
+type SandboxStorage struct {
+	Sandbox       string    `json:"sandbox"`
+	Name          string    `json:"name"`
+	Save          string    `json:"save"`
+	Bytes         int64     `json:"bytes"`
+	SavedAt       time.Time `json:"saved_at"`
+	ChargedMicros int64     `json:"charged_micros"`
+}
+
+func read(path string, q url.Values) call {
 	return call{method: http.MethodGet, path: path, query: q}
 }
 
 // route is the path of this sandbox followed by fixed or validated parts.
 func (s Sandbox) route(parts ...string) (string, error) {
-	if err := segment("ID", s.ID); err != nil {
+	if err := segment("sandbox ID", s.ID); err != nil {
 		return "", err
 	}
 	return strings.Join(append([]string{sandboxesPath, s.ID}, parts...), "/"), nil
 }
 
-func (c *Client) sandbox(ctx context.Context, s call) (Sandbox, error) {
-	box, err := typed[Sandbox](ctx, c, s)
-	if err != nil {
-		return Sandbox{}, err
-	}
-	if box.ID == "" || box.Phase == "" || (box.Pending && box.Ticket == "") {
-		return Sandbox{}, unreadable(s, nil, errors.New("incomplete sandbox status"))
-	}
-	box.client = c
-	return box, nil
+// waiting reports a state that Heaven itself is about to change.
+func (s Sandbox) waiting() bool {
+	return slices.Contains([]string{"queued", "starting", "pausing", "stopping", "deleting"}, s.State)
 }
 
-// transition sends one lifecycle change and then only reads its ticket.
-func (c *Client) transition(ctx context.Context, method, path string, body any, expected string, opts SandboxChange) (Sandbox, error) {
-	req, err := change(path, body, opts.RequestID)
+func (c *Client) sandbox(ctx context.Context, s call, goal string) (Sandbox, error) {
+	box, err := typed[Sandbox](ctx, c, s)
+	box.client, box.goal = c, goal
+	return box, err
+}
+
+// transition sends one change and then only reads its run.
+func (c *Client) transition(ctx context.Context, path string, body any, goal string, opts SandboxChange) (Sandbox, error) {
+	req, err := change(path, body, opts.IdempotencyKey)
 	if err != nil {
 		return Sandbox{}, err
 	}
-	req.method = method
-	box, err := c.sandbox(ctx, req)
-	if err != nil {
-		return Sandbox{}, err
-	}
-	box.expected = expected
-	if opts.Detached && box.Pending {
-		return box, nil
+	box, err := c.sandbox(ctx, req, goal)
+	if err != nil || opts.Detached {
+		return box, err
 	}
 	return box.Wait(ctx)
 }
 
-func (s Sandbox) lifecycle(ctx context.Context, action string, body any, expected string, opts SandboxChange) (Sandbox, error) {
+func (s Sandbox) lifecycle(ctx context.Context, action string, body any, goal string, opts SandboxChange) (Sandbox, error) {
 	path, err := s.route(action)
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return s.client.transition(ctx, http.MethodPost, path, body, expected, opts)
+	return s.client.transition(ctx, path, body, goal, opts)
 }
 
-// SandboxSnapshot is a named disk save. Times are Unix nanoseconds.
-// An expiration of zero means there is no deadline.
-type SandboxSnapshot struct {
-	Snapshot     string `json:"snapshot"`
-	Sandbox      string `json:"sandbox"`
-	SourceTicket string `json:"source_ticket"`
-	Size         string `json:"size"`
-	Nested       bool   `json:"nested"`
-	Phase        string `json:"phase"`
-	Bytes        int64  `json:"bytes"`
-	CreatedAt    int64  `json:"created_at"`
-	ExpiresAt    int64  `json:"expires_at"`
-}
-
-type snapshotResponse struct {
-	Snapshots []SandboxSnapshot `json:"snapshots"`
-}
-
-func (c *Client) snapshotChange(ctx context.Context, method, path, requestID string, body any) (SandboxSnapshot, error) {
-	req, err := change(path, body, requestID)
+// begin makes a new sandbox and waits for it to run. If it does not, begin
+// deletes it. Otherwise it could go on or start later, and cost money
+// unnoticed.
+func (c *Client) begin(ctx context.Context, path string, body any, opts SandboxChange) (Sandbox, error) {
+	if err := ctx.Err(); err != nil {
+		return Sandbox{}, err
+	}
+	// Ending ctx must not lose the ID of a sandbox that is being made, so
+	// the answer gets 10 more seconds.
+	kept, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	defer context.AfterFunc(ctx, func() {
+		if sleep(kept, 10*time.Second) == nil {
+			cancel()
+		}
+	})()
+	box, err := c.transition(kept, path, body, "running", SandboxChange{opts.IdempotencyKey, true})
 	if err != nil {
-		return SandboxSnapshot{}, err
+		if ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+		}
+		return box, err
 	}
-	req.method = method
-	result, err := typed[snapshotResponse](ctx, c, req)
-	if err != nil {
-		return SandboxSnapshot{}, err
+	if opts.Detached {
+		return box, nil
 	}
-	if len(result.Snapshots) != 1 {
-		return SandboxSnapshot{}, unreadable(req, nil, errors.New("missing snapshot receipt"))
+	// A request that repeats an earlier key can answer a sandbox with work in it.
+	unused := opts.IdempotencyKey == "" || box.waiting()
+	if err = ctx.Err(); err == nil {
+		box, err = box.Wait(ctx)
 	}
-	return result.Snapshots[0], nil
+	if err == nil || !unused || box.State == "deleted" || box.State == "failed" {
+		return box, err
+	}
+	late, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer stop()
+	if _, deleteErr := box.Delete(late, SandboxChange{Detached: true}); deleteErr != nil {
+		return box, &APIError{Code: "cleanup_failed", Run: box.Run, cause: errors.Join(err, deleteErr), Message: "Sandbox " + box.ID +
+			" did not start, and deleting it failed. It can still start and cost money, so delete it by that ID."}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("heaven: the sandbox did not start in time, so it was deleted. Use a context with a later deadline, or Detached to keep it in the queue: %w", err)
+	}
+	return box, err
 }
 
-// Snapshot names this verified disk save, including any saved credentials.
-func (s Sandbox) Snapshot(ctx context.Context, name, requestID string) (SandboxSnapshot, error) {
-	path, err := s.route("snapshots")
-	if err != nil {
-		return SandboxSnapshot{}, err
-	}
-	body := map[string]string{"snapshot": name}
-	if s.Ticket != "" {
-		body["source_ticket"] = s.Ticket
-	}
-	return s.client.snapshotChange(ctx, http.MethodPost, path, requestID, body)
-}
-
-// ListSandboxSnapshots lists this project's available disk saves.
-func (c *Client) ListSandboxSnapshots(ctx context.Context) ([]SandboxSnapshot, error) {
-	result, err := typed[snapshotResponse](ctx, c, sandboxRead(snapshotsPath, nil))
-	return result.Snapshots, err
-}
-
-// DeleteSandboxSnapshot prevents new copies. The name stays reserved.
-func (c *Client) DeleteSandboxSnapshot(ctx context.Context, name, requestID string) (SandboxSnapshot, error) {
-	if err := segment("snapshot", name); err != nil {
-		return SandboxSnapshot{}, err
-	}
-	return c.snapshotChange(ctx, http.MethodDelete, snapshotsPath+"/"+name, requestID, nil)
-}
-
-// CreateSandbox waits for running unless Detached. If the wait times out,
-// it returns the accepted handle together with the context error.
+// CreateSandbox creates a sandbox and waits until it runs, for as long as
+// ctx allows. If it does not start by then, it is deleted. Set Detached to
+// get the sandbox as soon as Heaven has accepted it, and to delete it
+// yourself.
 func (c *Client) CreateSandbox(ctx context.Context, opts SandboxOptions) (Sandbox, error) {
-	return c.transition(ctx, http.MethodPost, sandboxesPath, opts, "running", SandboxChange{opts.RequestID, opts.Detached})
+	return c.begin(ctx, sandboxesPath, opts, SandboxChange{opts.IdempotencyKey, opts.Detached})
 }
 
-// WithSandbox runs fn and deletes the temporary sandbox even on callback
-// failure or context cancellation. Cleanup has its own one-minute deadline.
+// WithSandbox creates a sandbox, runs fn with it and deletes it, whatever
+// happens, also when ctx ends. Deleting has a minute of its own.
 func (c *Client) WithSandbox(ctx context.Context, opts SandboxOptions, fn func(Sandbox) error) (err error) {
 	opts.Detached = false
 	box, err := c.CreateSandbox(ctx, opts)
 	if err != nil {
-		if box.Pending && box.Ticket != "" {
-			return fmt.Errorf("waiting for sandbox ticket %s: %w", box.Ticket, err)
-		}
 		return err
 	}
 	defer func() {
@@ -245,172 +359,279 @@ func (c *Client) WithSandbox(ctx context.Context, opts SandboxOptions, fn func(S
 	return fn(box)
 }
 
-// GetSandbox reconnects by stable ID or name.
+// GetSandbox reads a sandbox by its ID or name.
 func (c *Client) GetSandbox(ctx context.Context, id string) (Sandbox, error) {
 	path, err := Sandbox{ID: id}.route()
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return c.sandbox(ctx, sandboxRead(path, nil))
+	return c.sandbox(ctx, read(path, nil), "")
 }
 
-// A failed read does not mean the accepted operation failed. Keep its ID
-// on the original API error, including when a callback only returns error.
-func pollError(err error, id string) error {
+// GetRun reads one run of a sandbox, such as one that you started before
+// your program restarted.
+func (c *Client) GetRun(ctx context.Context, run string) (Sandbox, error) {
+	return c.run(ctx, run, "", 0)
+}
+
+func (c *Client) run(ctx context.Context, run, goal string, hold int) (Sandbox, error) {
+	if err := segment("run", run); err != nil {
+		return Sandbox{}, err
+	}
+	req := read(runsPath+run, nil)
+	req.hold = hold
+	box, err := c.sandbox(ctx, req, goal)
 	var api *APIError
-	if errors.As(err, &api) && api.OperationID == "" {
-		api.OperationID = id
+	if errors.As(err, &api) {
+		api.Run = run
+	}
+	return box, err
+}
+
+// ListSandboxes reads the project's sandboxes, newest first.
+func (c *Client) ListSandboxes(ctx context.Context, opts SandboxListOptions) ([]Sandbox, error) {
+	query := url.Values{"limit": {"200"}}
+	if len(opts.States) > 0 {
+		query.Set("state", strings.Join(opts.States, ","))
+	}
+	var labels []string
+	for name, value := range opts.Labels {
+		labels = append(labels, name+":"+value)
+	}
+	if len(labels) > 0 {
+		slices.Sort(labels)
+		query.Set("label", strings.Join(labels, ","))
+	}
+	var boxes []Sandbox
+	for {
+		page, err := typed[struct {
+			Sandboxes []Sandbox `json:"sandboxes"`
+			Next      string    `json:"next_cursor"`
+		}](ctx, c, read(sandboxesPath, query))
+		if err != nil {
+			return nil, err
+		}
+		for _, box := range page.Sandboxes {
+			box.client = c
+			boxes = append(boxes, box)
+		}
+		if page.Next == "" {
+			return boxes, nil
+		}
+		query.Set("cursor", page.Next)
+	}
+}
+
+// SandboxWallet reads the project's credit.
+func (c *Client) SandboxWallet(ctx context.Context) (SandboxWallet, error) {
+	return typed[SandboxWallet](ctx, c, read("/v2/project/wallet", nil))
+}
+
+// Project reads the project and what this key may do in it.
+func (c *Client) Project(ctx context.Context) (SandboxProject, error) {
+	return typed[SandboxProject](ctx, c, read("/v2/project", nil))
+}
+
+// ListSandboxSnapshots lists the project's snapshots.
+func (c *Client) ListSandboxSnapshots(ctx context.Context) ([]SandboxSnapshot, error) {
+	result, err := typed[struct {
+		Snapshots []SandboxSnapshot `json:"snapshots"`
+	}](ctx, c, read(snapshotsPath, nil))
+	return result.Snapshots, err
+}
+
+// DeleteSandboxSnapshot deletes a snapshot. Sandboxes that started from it
+// keep their disks. Its name cannot be used again.
+func (c *Client) DeleteSandboxSnapshot(ctx context.Context, name, idempotencyKey string) (SandboxSnapshot, error) {
+	if err := segment("snapshot", name); err != nil {
+		return SandboxSnapshot{}, err
+	}
+	req, err := change(snapshotsPath+"/"+name, nil, idempotencyKey)
+	if err != nil {
+		return SandboxSnapshot{}, err
+	}
+	req.method = http.MethodDelete
+	return typed[SandboxSnapshot](ctx, c, req)
+}
+
+// Snapshot gives the disk of this stopped or paused sandbox a name, to
+// start new sandboxes from. It includes any credentials on the disk. It
+// waits up to five minutes for the save to be copied.
+func (s Sandbox) Snapshot(ctx context.Context, name, idempotencyKey string) (SandboxSnapshot, error) {
+	path, err := s.route("snapshots")
+	if err != nil {
+		return SandboxSnapshot{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	source, err := s.Wait(ctx)
+	if err != nil {
+		return SandboxSnapshot{}, err
+	}
+	req, err := change(path, map[string]string{"snapshot": name, "source_run": source.Run}, idempotencyKey)
+	if err != nil {
+		return SandboxSnapshot{}, err
+	}
+	for {
+		snapshot, err := typed[SandboxSnapshot](ctx, s.client, req)
+		var api *APIError
+		if !errors.As(err, &api) || api.Code != "snapshot_uploading" {
+			return snapshot, waitError(ctx, err)
+		}
+		if err := sleep(ctx, time.Duration(max(1, api.RetryAfterSeconds))*time.Second); err != nil {
+			return SandboxSnapshot{}, err
+		}
+	}
+}
+
+// pollEvery spaces the reads of a wait that Heaven does not hold.
+const pollEvery = 250 * time.Millisecond
+
+// hold is how many whole seconds Heaven may hold an answer that must arrive
+// a second before ctx ends. Zero means poll instead.
+func hold(ctx context.Context) int {
+	limit := 20 * time.Second
+	if end, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(end)-time.Second)
+	}
+	return max(0, int(limit/time.Second))
+}
+
+// beforeRead spaces reads. One that Heaven holds goes at once, but no
+// sooner than a poll after the read before it, which began at last.
+func beforeRead(ctx context.Context, last time.Time) error {
+	d := pollEvery
+	if hold(ctx) > 0 {
+		d -= time.Since(last)
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	return sleep(ctx, d)
+}
+
+// waitError reports the end of the caller's own time as itself, not as a
+// connection that failed.
+func waitError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
 	}
 	return err
 }
 
-// SandboxTicket reconnects to a lifecycle operation by ticket.
-func (c *Client) SandboxTicket(ctx context.Context, ticket string) (Sandbox, error) {
-	if err := segment("ticket", ticket); err != nil {
-		return Sandbox{}, err
-	}
-	box, err := c.sandbox(ctx, sandboxRead(ticketsPath+ticket, nil))
-	return box, pollError(err, ticket)
-}
-
-// ListSandboxes returns the sandboxes in the project selected by the API key.
-func (c *Client) ListSandboxes(ctx context.Context) ([]Sandbox, error) {
-	list, err := typed[struct{ Sandboxes []Sandbox }](ctx, c, sandboxRead(sandboxesPath, nil))
-	if err != nil {
-		return nil, err
-	}
-	for i := range list.Sandboxes {
-		list.Sandboxes[i].client = c
-	}
-	return list.Sandboxes, nil
-}
-
-// SandboxWallet reads project balances.
-func (c *Client) SandboxWallet(ctx context.Context) (SandboxWallet, error) {
-	return typed[SandboxWallet](ctx, c, sandboxRead(walletPath, nil))
-}
-
-func sandboxPoll(ctx context.Context) error {
-	timer := time.NewTimer(250 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-// Wait polls the ticket and sends no change. Cancelling ctx stops the local
-// wait, returning the current snapshot, which can wait again later. The
-// accepted operation continues.
+// Wait waits until the change that returned this sandbox is done. It
+// returns the sandbox as it was last seen, with an error if it ended in
+// another state than you asked for or if ctx ended first. Ending ctx leaves
+// the work running.
 func (s Sandbox) Wait(ctx context.Context) (Sandbox, error) {
-	for s.Pending {
-		if err := sandboxPoll(ctx); err != nil {
+	return s.wait(ctx, time.Time{})
+}
+
+func (s Sandbox) wait(ctx context.Context, last time.Time) (Sandbox, error) {
+	for s.waiting() {
+		if err := beforeRead(ctx, last); err != nil {
 			return s, err
 		}
-		next, err := s.client.SandboxTicket(ctx, s.Ticket)
+		last = time.Now()
+		next, err := s.client.run(ctx, s.Run, s.goal, hold(ctx))
 		if err != nil {
-			return s, err
+			return s, waitError(ctx, err)
 		}
-		next.expected = s.expected
 		s = next
 	}
-	return s, s.settled()
+	// A sandbox that never started left nothing to delete.
+	if s.goal == "" || s.State == s.goal || s.goal == "deleted" && s.State == "failed" {
+		return s, nil
+	}
+	message := fmt.Sprintf("Sandbox %s is %s, not %s.", s.ID, s.State, s.goal)
+	if s.Reason != nil {
+		message += " " + s.Reason.Message
+	}
+	return s, &APIError{Code: "sandbox_failed", Message: message, State: s.State, Run: s.Run}
 }
 
-// settled refuses a finished operation that did not reach what was asked.
-// expected is "running", "destroyed", or the persistence a stop ("files") or
-// suspend ("memory") must report. Neither save falls back to the other.
-func (s Sandbox) settled() error {
-	var done bool
-	want := s.expected
-	switch want {
-	case "":
-		return nil
-	case "running":
-		done = s.Phase == "running"
-	case "destroyed":
-		done = s.Phase == "closed" && s.Outcome == "destroyed"
-	default:
-		done = s.Phase == "closed" && s.Outcome == "suspended" && s.Persistence == want
-		want = "suspended with " + want + " saved"
-	}
-	if done {
-		return nil
-	}
-	return &APIError{Kind: "sandbox_failed", OperationID: s.Ticket, Message: fmt.Sprintf(
-		"sandbox %s ticket %s expected %s, got phase %q outcome %q persistence %q reason %q",
-		s.ID, s.Ticket, want, s.Phase, s.Outcome, s.Persistence, s.Reason)}
-}
-
-// Cancel requests cancellation of the queued ticket and does not wait.
-func (s Sandbox) Cancel(ctx context.Context, requestID string) (Sandbox, error) {
-	if err := segment("ticket", s.Ticket); err != nil {
+// Cancel cancels this start while it is queued. A sandbox with a save keeps it.
+func (s Sandbox) Cancel(ctx context.Context, idempotencyKey string) (Sandbox, error) {
+	if err := segment("run", s.Run); err != nil {
 		return Sandbox{}, err
 	}
-	return s.client.transition(ctx, http.MethodPost, ticketsPath+s.Ticket+"/cancel", struct{}{}, "", SandboxChange{requestID, true})
+	return s.client.transition(ctx, runsPath+s.Run+"/cancel", struct{}{}, "", SandboxChange{idempotencyKey, true})
 }
 
-// Stop saves the sandbox's files and ends its processes. Any size can stop.
-// The wait fails unless the sandbox reports files saved.
+// Stop stops the sandbox and keeps its files. Its programs end, and so does
+// the charge.
 func (s Sandbox) Stop(ctx context.Context, opts SandboxChange) (Sandbox, error) {
-	return s.lifecycle(ctx, "stop", struct{}{}, "files", opts)
+	return s.lifecycle(ctx, "stop", struct{}{}, "stopped", opts)
 }
 
-// Suspend saves memory as well as files. Nested VMs can only save files.
-// The wait fails unless the sandbox reports memory saved.
-func (s Sandbox) Suspend(ctx context.Context, opts SandboxChange) (Sandbox, error) {
-	return s.lifecycle(ctx, "suspend", struct{}{}, "memory", opts)
+// Pause keeps the sandbox's memory, programs and files, and ends the
+// charge. A nested sandbox can only stop.
+func (s Sandbox) Pause(ctx context.Context, opts SandboxChange) (Sandbox, error) {
+	return s.lifecycle(ctx, "pause", struct{}{}, "paused", opts)
 }
 
-type startBody struct {
-	Size    string `json:"size,omitempty"`
-	Seconds int    `json:"seconds,omitempty"`
+// Start starts a stopped sandbox from its files. A paused one is refused with
+// memory_saved unless you set DiscardMemory.
+func (s Sandbox) Start(ctx context.Context, opts SandboxStartOptions) (Sandbox, error) {
+	return s.lifecycle(ctx, "start", opts, "running", SandboxChange{opts.IdempotencyKey, opts.Detached})
 }
 
-// SandboxForkOptions selects the child name and runtime. The source ticket,
-// size and virtualization mode are inherited from the stopped sandbox.
-type SandboxForkOptions struct {
-	Name      string
-	Seconds   int
-	RequestID string
-	Detached  bool
+// Resume continues a paused sandbox where it left off.
+func (s Sandbox) Resume(ctx context.Context, opts SandboxStartOptions) (Sandbox, error) {
+	return s.lifecycle(ctx, "resume", opts, "running", SandboxChange{opts.IdempotencyKey, opts.Detached})
 }
 
-// Fork starts an independent copy of the stopped disk, including any saved
-// credentials. The original stays stopped.
+// Update changes when this sandbox pauses or stops by itself, at any time.
+func (s Sandbox) Update(ctx context.Context, timers SandboxTimers) (Sandbox, error) {
+	path, err := s.route()
+	if err != nil {
+		return Sandbox{}, err
+	}
+	req, err := change(path, timers, timers.IdempotencyKey)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	req.method = http.MethodPatch
+	return s.client.sandbox(ctx, req, "")
+}
+
+// Fork starts a new sandbox from the files of this stopped one, including
+// any credentials on its disk. Like CreateSandbox, it leaves nothing behind
+// when it fails.
 func (s Sandbox) Fork(ctx context.Context, opts SandboxForkOptions) (Sandbox, error) {
+	path, err := s.route("fork")
+	if err != nil {
+		return Sandbox{}, err
+	}
 	body := struct {
-		Name         string `json:"name,omitempty"`
-		Seconds      int    `json:"seconds,omitempty"`
-		SourceTicket string `json:"source_ticket,omitempty"`
-	}{opts.Name, opts.Seconds, s.Ticket}
-	return s.lifecycle(ctx, "fork", body, "running", SandboxChange{opts.RequestID, opts.Detached})
+		Name             string `json:"name,omitempty"`
+		StopAfterSeconds int    `json:"stop_after_seconds,omitempty"`
+		SourceRun        string `json:"source_run,omitempty"`
+	}{opts.Name, opts.StopAfterSeconds, s.Run}
+	return s.client.begin(ctx, path, body, SandboxChange{opts.IdempotencyKey, opts.Detached})
 }
 
-// Start boots a stopped sandbox from its files. Name is ignored.
-func (s Sandbox) Start(ctx context.Context, opts SandboxOptions) (Sandbox, error) {
-	return s.lifecycle(ctx, "start", startBody{opts.Size, opts.Seconds}, "running", SandboxChange{opts.RequestID, opts.Detached})
-}
-
-// Resume continues a suspended sandbox from its memory. Name is ignored.
-func (s Sandbox) Resume(ctx context.Context, opts SandboxOptions) (Sandbox, error) {
-	return s.lifecycle(ctx, "resume", startBody{opts.Size, opts.Seconds}, "running", SandboxChange{opts.RequestID, opts.Detached})
-}
-
-// Delete permanently deletes the sandbox.
+// Delete deletes the sandbox with its files, memory and command output.
+// This cannot be undone.
 func (s Sandbox) Delete(ctx context.Context, opts SandboxChange) (Sandbox, error) {
 	path, err := s.route()
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return s.client.transition(ctx, http.MethodDelete, path, nil, "destroyed", opts)
-}
-
-// Destroy is Delete.
-func (s Sandbox) Destroy(ctx context.Context, opts SandboxChange) (Sandbox, error) {
-	return s.Delete(ctx, opts)
+	req, err := change(path, nil, opts.IdempotencyKey)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	req.method = http.MethodDelete
+	if !opts.Detached {
+		req.hold = hold(ctx)
+	}
+	sent := time.Now()
+	box, err := s.client.sandbox(ctx, req, "deleted")
+	if err != nil || opts.Detached {
+		return box, err
+	}
+	return box.wait(ctx, sent)
 }
 
 func (c *Client) job(ctx context.Context, req call) (SandboxJob, error) {
@@ -418,113 +639,137 @@ func (c *Client) job(ctx context.Context, req call) (SandboxJob, error) {
 	if err != nil {
 		return SandboxJob{}, err
 	}
-	if job.Sandbox == "" || job.Job == "" {
-		return SandboxJob{}, unreadable(req, nil, errors.New("incomplete job status"))
+	if job.Encoding == "base64" {
+		for _, stream := range []*string{&job.Stdout, &job.Stderr} {
+			raw, err := base64.StdEncoding.DecodeString(*stream)
+			if err != nil {
+				return SandboxJob{}, noAnswer("Heaven's answer could not be read.", req.key, 0, err)
+			}
+			*stream = string(raw)
+		}
 	}
 	job.client = c
 	return job, nil
 }
 
-// Exec runs one command. Set Detached to receive the job ID immediately.
-// The request ID becomes the job ID, so it follows the same rule as an ID.
+// Exec runs a shell command as root and waits until it ends. Its exit code
+// is in the result, whatever it is. Ending ctx ends only the wait. The
+// idempotency key becomes the job's ID.
 func (s Sandbox) Exec(ctx context.Context, command string, opts SandboxChange) (SandboxJob, error) {
 	path, err := s.route("exec")
 	if err != nil {
 		return SandboxJob{}, err
 	}
-	body := map[string]string{"command": command}
-	req, err := change(path, body, opts.RequestID)
+	body := map[string]any{"command": command}
+	req, err := change(path, body, opts.IdempotencyKey)
 	if err != nil {
 		return SandboxJob{}, err
 	}
-	if err := segment("job", req.key); err != nil {
-		return SandboxJob{}, err
+	if seconds := hold(ctx); seconds > 0 && !opts.Detached {
+		body["wait_seconds"], req.hold = seconds, seconds
 	}
-	body["job"] = req.key
+	sent := time.Now()
 	job, err := s.client.job(ctx, req)
 	if err != nil || opts.Detached {
 		return job, err
 	}
-	return job.Wait(ctx)
+	return job.wait(ctx, sent)
 }
 
-func (s Sandbox) jobRoute(job string, parts ...string) (string, error) {
+func (s Sandbox) readJob(ctx context.Context, job string, query url.Values, hold int, parts ...string) (SandboxJob, error) {
 	if err := segment("job", job); err != nil {
-		return "", err
+		return SandboxJob{}, err
 	}
-	return s.route(append([]string{"jobs", job}, parts...)...)
-}
-
-// Result reads a previous command without running it again.
-func (s Sandbox) Result(ctx context.Context, job string) (SandboxJob, error) {
-	path, err := s.jobRoute(job)
+	path, err := s.route(append([]string{"jobs", job}, parts...)...)
 	if err != nil {
 		return SandboxJob{}, err
 	}
-	result, err := s.client.job(ctx, sandboxRead(path, nil))
-	return result, pollError(err, job)
+	req := read(path, query)
+	req.hold = hold
+	result, err := s.client.job(ctx, req)
+	var api *APIError
+	if errors.As(err, &api) {
+		api.Job = job
+	}
+	return result, err
 }
 
-// Wait polls for a terminal exit code. A nonzero exit is a command result.
+// Result reads a command by its job ID. It never runs it again.
+func (s Sandbox) Result(ctx context.Context, job string) (SandboxJob, error) {
+	return s.readJob(ctx, job, nil, 0)
+}
+
+// Logs reads only what a command printed after the Next of an earlier read.
+// An empty after reads from the start. One read can have less than everything,
+// also after the command has ended. To get it all, read on until State is no
+// longer "running" and the read has no output.
+func (s Sandbox) Logs(ctx context.Context, job, after string) (SandboxJob, error) {
+	query := url.Values{}
+	if after != "" {
+		query.Set("after", after)
+	}
+	return s.readJob(ctx, job, query, 0, "logs")
+}
+
+// Wait waits until the command ends, for as long as ctx allows. A command
+// that exits with an error is a normal result. Ending ctx leaves the
+// command running.
 func (j SandboxJob) Wait(ctx context.Context) (SandboxJob, error) {
-	for j.Pending {
-		if err := sandboxPoll(ctx); err != nil {
+	return j.wait(ctx, time.Time{})
+}
+
+// wait follows a request that began at last.
+func (j SandboxJob) wait(ctx context.Context, last time.Time) (SandboxJob, error) {
+	for j.State == "running" {
+		if err := beforeRead(ctx, last); err != nil {
 			return j, err
 		}
-		box := Sandbox{ID: j.Sandbox, client: j.client}
-		next, err := box.Result(ctx, j.Job)
+		last = time.Now()
+		next, err := Sandbox{ID: j.Sandbox, client: j.client}.readJob(ctx, j.ID, nil, hold(ctx))
 		if err != nil {
-			return j, err
+			return j, waitError(ctx, err)
 		}
 		j = next
 	}
 	if j.ExitCode == nil {
-		return j, &APIError{Kind: "sandbox_failed", OperationID: j.Job, Message: "job ended without an exit code"}
+		why := "Its state is " + j.State + "."
+		if j.Reason != nil {
+			why = j.Reason.Message
+		}
+		return j, &APIError{Code: "job_failed", Message: "Command " + j.ID + " has no exit code. " + why, State: j.State, Job: j.ID}
 	}
 	return j, nil
 }
 
-// Text returns the combined output as a string.
-func (j SandboxJob) Text() string { return string(j.Output) }
-
-// Logs reads output starting at a byte offset.
-func (s Sandbox) Logs(ctx context.Context, job string, offset int64) (SandboxLogs, error) {
-	path, err := s.jobRoute(job, "logs")
-	if err != nil {
-		return SandboxLogs{}, err
-	}
-	return typed[SandboxLogs](ctx, s.client, sandboxRead(path, url.Values{"offset": {strconv.FormatInt(offset, 10)}}))
-}
-
-// ReadFile downloads a guest file as bytes.
+// ReadFile reads a file of up to 1 MiB.
 func (s Sandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	route, err := s.route("files")
 	if err != nil {
 		return nil, err
 	}
-	req := sandboxRead(route, url.Values{"path": {path}})
+	req := read(route, url.Values{"path": {path}})
 	req.files = true
-	reply, err := s.client.send(ctx, req)
-	return reply.Data, err
+	return s.client.send(ctx, req)
 }
 
-// WriteFile uploads bytes to the sandbox and returns the byte count.
-func (s Sandbox) WriteFile(ctx context.Context, path string, data []byte, requestID string) (int64, error) {
+// WriteFile writes a file of up to 1 MiB and returns its size in bytes.
+func (s Sandbox) WriteFile(ctx context.Context, path string, data []byte, idempotencyKey string) (int64, error) {
 	route, err := s.route("files")
 	if err != nil {
 		return 0, err
 	}
-	req, err := change(route, data, requestID)
+	req, err := change(route, append([]byte{}, data...), idempotencyKey)
 	if err != nil {
 		return 0, err
 	}
-	req.query = url.Values{"path": {path}}
-	req.files = true
-	reply, err := typed[struct{ Bytes int64 }](ctx, s.client, req)
+	req.query, req.files = url.Values{"path": {path}}, true
+	reply, err := typed[struct {
+		Bytes int64 `json:"bytes"`
+	}](ctx, s.client, req)
 	return reply.Bytes, err
 }
 
-// SandboxTransfer describes a single resumable file operation under /work.
+// SandboxTransfer is one step of a transfer under /work.
 type SandboxTransfer struct {
 	ID         string `json:"id"`
 	Path       string `json:"path"`
@@ -536,9 +781,9 @@ type SandboxTransfer struct {
 	Executable bool   `json:"executable,omitempty"`
 }
 
-// SandboxTransferResult contains the run ticket, next offset and optional download bytes.
+// SandboxTransferResult is the answer to one step of a transfer.
 type SandboxTransferResult struct {
-	Ticket     string   `json:"ticket"`
+	Run        string   `json:"run"`
 	Size       int64    `json:"size"`
 	Offset     int64    `json:"offset"`
 	Digest     string   `json:"digest"`
@@ -549,19 +794,20 @@ type SandboxTransferResult struct {
 	Data       []byte   `json:"data"`
 }
 
-// Transfer sends one step. Keep the ticket returned by start. Send at most
-// 512 KiB per chunk and the completed file's SHA-256 digest at commit.
-func (s Sandbox) Transfer(ctx context.Context, step SandboxTransfer, ticket string, data []byte) (SandboxTransferResult, error) {
+// Transfer sends one step. Pass the Run that the start step returned to
+// every later step. A chunk has up to 512 KiB. Commit with the SHA-256
+// digest of the whole file.
+func (s Sandbox) Transfer(ctx context.Context, step SandboxTransfer, run string, data []byte) (SandboxTransferResult, error) {
 	route, err := s.route("transfer")
 	if err != nil {
 		return SandboxTransferResult{}, err
 	}
 	if len(data) > 512<<10 {
-		return SandboxTransferResult{}, errors.New("heaven: transfer chunk exceeds 512 KiB")
+		return SandboxTransferResult{}, errors.New("heaven: a chunk has up to 512 KiB")
 	}
 	body := map[string]any{"transfer": step}
-	if ticket != "" {
-		body["ticket"] = ticket
+	if run != "" {
+		body["run"] = run
 	}
 	if len(data) > 0 {
 		body["data"] = data
@@ -573,120 +819,80 @@ func (s Sandbox) Transfer(ctx context.Context, step SandboxTransfer, ticket stri
 	return typed[SandboxTransferResult](ctx, s.client, req)
 }
 
-// Preview publishes one port privately unless link or public is explicit.
+// Preview gets a web address for a port. Only people in the project can
+// open it unless you choose "link" or "public".
 func (s Sandbox) Preview(ctx context.Context, port int, opts PreviewOptions) (SandboxPreview, error) {
 	path, err := s.route("previews")
 	if err != nil {
 		return SandboxPreview{}, err
 	}
-	if opts.Visibility == "" {
-		opts.Visibility = "private"
+	body := map[string]any{"port": port, "visibility": "private"}
+	if opts.Visibility != "" {
+		body["visibility"] = opts.Visibility
 	}
-	body := map[string]any{"port": port, "visibility": opts.Visibility}
-	if opts.ExpiresIn != 0 {
-		body["expires_in"] = opts.ExpiresIn
+	if opts.ExpiresInSeconds != 0 {
+		body["expires_in_seconds"] = opts.ExpiresInSeconds
 	}
-	req, err := change(path, body, opts.RequestID)
+	req, err := change(path, body, opts.IdempotencyKey)
 	if err != nil {
 		return SandboxPreview{}, err
 	}
-	return typed[SandboxPreview](ctx, s.client, req)
+	preview, err := typed[SandboxPreview](ctx, s.client, req)
+	return preview.withOrigin(), err
 }
 
-// Previews lists active previews.
+// withOrigin cuts the app's own address out of URL if the answer lacks it.
+func (p SandboxPreview) withOrigin() SandboxPreview {
+	u, err := url.Parse(p.URL)
+	if p.Origin != "" || err != nil {
+		return p
+	}
+	host := u.Host
+	if p.Visibility == "private" {
+		host = u.Query().Get("host")
+	}
+	if host != "" {
+		p.Origin = "https://" + host
+	}
+	return p
+}
+
+// Previews lists the sandbox's web previews.
 func (s Sandbox) Previews(ctx context.Context) ([]SandboxPreview, error) {
 	path, err := s.route("previews")
 	if err != nil {
 		return nil, err
 	}
-	reply, err := typed[struct{ Previews []SandboxPreview }](ctx, s.client, sandboxRead(path, nil))
+	reply, err := typed[struct {
+		Previews []SandboxPreview `json:"previews"`
+	}](ctx, s.client, read(path, nil))
+	for i, preview := range reply.Previews {
+		reply.Previews[i] = preview.withOrigin()
+	}
 	return reply.Previews, err
 }
 
-// Withdraw removes a preview if the revision matches.
-func (s Sandbox) Withdraw(ctx context.Context, name string, revision int64, requestID string) (bool, error) {
+// Withdraw closes a web preview, if revision is still its current one.
+func (s Sandbox) Withdraw(ctx context.Context, name string, revision int64, idempotencyKey string) (bool, error) {
 	path, err := s.route("previews", "withdraw")
 	if err != nil {
 		return false, err
 	}
-	req, err := change(path, map[string]any{"name": name, "revision": revision}, requestID)
+	req, err := change(path, map[string]any{"name": name, "revision": revision}, idempotencyKey)
 	if err != nil {
 		return false, err
 	}
-	reply, err := typed[struct{ Withdrawn bool }](ctx, s.client, req)
+	reply, err := typed[struct {
+		Withdrawn bool `json:"withdrawn"`
+	}](ctx, s.client, req)
 	return reply.Withdrawn, err
 }
 
-// SandboxProject describes the project and actions selected by the key.
-type SandboxProject struct {
-	Selected string
-	Project  struct {
-		ID, Name, Role string
-		Cap            int64
-	}
-	Actions []string
-}
-
-// Project reads the project selected by the API key.
-func (c *Client) Project(ctx context.Context) (SandboxProject, error) {
-	return typed[SandboxProject](ctx, c, sandboxRead(projectPath, nil))
-}
-
-// SandboxStorage describes a save or an earlier receipt. A current save with
-// zero FreeUntil and ExpiresAt has free storage and no deadline.
-type SandboxStorage struct {
-	Sandbox, Name, Phase string
-	Pending              bool
-	Storage              struct {
-		Save, Revision, Quote                    string
-		Bytes, Maximum, Held, Estimated, Charged int64
-		SavedAt                                  int64 `json:"saved_at"`
-		FreeUntil                                int64 `json:"free_until"`
-		ExpiresAt                                int64 `json:"expires_at"`
-		DeletedAt                                int64 `json:"deleted_at"`
-		MicrosPerGiBSecond                       int64 `json:"micros_per_gib_second"`
-		MicrosPerGiB30Days                       int64 `json:"micros_per_gib_30_days,omitempty"`
-		QuotedUntil                              int64 `json:"quoted_until"`
-		DueForDeletion                           bool  `json:"due_for_deletion"`
-		Settled                                  bool
-	}
-}
-
-// Storage inspects charges and expiry for a saved sandbox. An empty save selects the current one.
-func (s Sandbox) Storage(ctx context.Context, save string) (SandboxStorage, error) {
+// Storage reads the size and time of the sandbox's save.
+func (s Sandbox) Storage(ctx context.Context) (SandboxStorage, error) {
 	path, err := s.route("storage")
 	if err != nil {
 		return SandboxStorage{}, err
 	}
-	var query url.Values
-	if save != "" {
-		query = url.Values{"save": {save}}
-	}
-	return typed[SandboxStorage](ctx, s.client, sandboxRead(path, query))
-}
-
-// Quote prices a storage extension without applying it.
-func (s Sandbox) Quote(ctx context.Context, seconds int) (SandboxStorage, error) {
-	path, err := s.route("storage", "quote")
-	if err != nil {
-		return SandboxStorage{}, err
-	}
-	req, err := change(path, map[string]any{"seconds": seconds}, "")
-	if err != nil {
-		return SandboxStorage{}, err
-	}
-	return typed[SandboxStorage](ctx, s.client, req)
-}
-
-// Extend applies a reviewed storage quote by ID.
-func (s Sandbox) Extend(ctx context.Context, quote, requestID string) (SandboxStorage, error) {
-	path, err := s.route("storage", "extend")
-	if err != nil {
-		return SandboxStorage{}, err
-	}
-	req, err := change(path, map[string]string{"quote": quote}, requestID)
-	if err != nil {
-		return SandboxStorage{}, err
-	}
-	return typed[SandboxStorage](ctx, s.client, req)
+	return typed[SandboxStorage](ctx, s.client, read(path, nil))
 }

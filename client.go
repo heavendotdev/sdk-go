@@ -1,6 +1,6 @@
 // Package heaven runs code in isolated Linux sandboxes for coding agents.
 // Use Client.WithSandbox for temporary work or Client.CreateSandbox to
-// keep a sandbox across connections. The Computer API is for legacy pools.
+// keep a sandbox across connections.
 package heaven
 
 import (
@@ -12,12 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
-	"strings"
 	"time"
 )
 
@@ -28,6 +27,11 @@ type Config struct {
 	BaseURL   string
 	APIKey    string
 	Transport http.RoundTripper
+	// MaxRetries is how many more times a request is sent when Heaven is
+	// busy or restarting, or when the connection is lost. Zero means 3, and
+	// a negative number means never. A change always carries the same
+	// idempotency key, so it is never done twice.
+	MaxRetries int
 }
 
 // Leave the credential out of diagnostic output, including %#v.
@@ -36,10 +40,11 @@ func (cfg Config) GoString() string { return cfg.String() }
 
 // Client is safe for concurrent use.
 type Client struct {
-	login *projectLogin
-	base  url.URL
-	key   string
-	http  *http.Client
+	login   *projectLogin
+	base    url.URL
+	key     string
+	http    *http.Client
+	retries int
 }
 
 func (c Client) String() string   { return "heaven.Client(" + c.base.Host + ")" }
@@ -77,15 +82,19 @@ func New(cfg Config) (*Client, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
 		return nil, errors.New("heaven: HTTP requires a loopback address")
 	}
+	if cfg.MaxRetries == 0 {
+		cfg.MaxRetries = 3
+	}
 	httpClient := &http.Client{
 		Transport:     cfg.Transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Client{login: login, base: *u, key: cfg.APIKey, http: httpClient}, nil
+	return &Client{login: login, base: *u, key: cfg.APIKey, http: httpClient, retries: cfg.MaxRetries}, nil
 }
 
-// NewRequestID makes a key that the caller can save before sending a change.
-func NewRequestID() (string, error) {
+// NewIdempotencyKey makes a key for a change. Make it before you send the
+// change, and save it if you may need to send it again.
+func NewIdempotencyKey() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
@@ -93,81 +102,82 @@ func NewRequestID() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
-// APIError is a refusal from Heaven or an unreadable response. Kind "unknown"
-// means the change may have happened. RequestID identifies the change when
-// it accepts an idempotency key. ReferenceID is the response header for support.
+// APIError is a request that Heaven refused, or one that got no usable
+// answer. Branch on Code and show Message, whose wording can change. Heaven
+// can add codes, so keep a default case.
+//
+// Three codes come from the SDK itself. "no_answer" means that no usable
+// answer arrived. "sandbox_failed" and "job_failed" mean that a wait ended
+// without the result it was for.
 type APIError struct {
-	Kind        string `json:"kind"`
-	Message     string `json:"message"`
-	RequestID   string `json:"request_id,omitempty"`
-	OperationID string `json:"operation_id,omitempty"`
-	URL         string `json:"url,omitempty"`
-	RetryAfter  int    `json:"retry_after,omitempty"` // seconds
-	Action      *struct {
-		Command string `json:"command"`
-		Line    string `json:"line"`
-	} `json:"action,omitempty"`
-	Status      int    `json:"-"`
-	ReferenceID string `json:"-"`
-	cause       error
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Field      string `json:"field"`      // The option that is wrong.
+	Permission string `json:"permission"` // The permission that the key lacks.
+	State      string `json:"state"`      // The state that ruled the request out.
+	Run        string `json:"run"`        // The run to look at.
+	Job        string `json:"-"`          // The command to look at.
+	Limit      int64  `json:"limit"`      // The limit that was hit.
+	// MissingMicros is how much credit is missing, in millionths of a US dollar.
+	MissingMicros int64 `json:"missing_micros"`
+	// RetryAfterSeconds is above zero when nothing is wrong with the
+	// request. The SDK sent it again after this wait, and it was still refused.
+	RetryAfterSeconds int `json:"retry_after_seconds"`
+	// IdempotencyKey is what the change was sent with. Send the same change
+	// with it again and it is never done twice.
+	IdempotencyKey string `json:"-"`
+	Status         int    `json:"-"` // The HTTP status, or zero when no answer arrived.
+	cause          error
+	again          bool
 }
 
-func (e *APIError) Error() string { return fmt.Sprintf("heaven: %s: %s", e.Kind, e.Message) }
+func (e *APIError) Error() string { return "heaven: " + e.Message }
 func (e *APIError) Unwrap() error { return e.cause }
-
-// Reply retains the full JSON data of a catalog command. ExitStatus can be
-// nonzero on HTTP 200 when some targets were refused.
-type Reply struct {
-	Data       json.RawMessage
-	RequestID  string
-	ExitStatus int
-}
 
 type call struct {
 	method, path, key string
 	query             url.Values
 	body              any
-	// The server may hold an operation read for longer than the usual timeout.
-	wait time.Duration
-	// A sandbox file transfer carries raw bytes and has its own budget.
-	files bool
+	hold              int  // Seconds that Heaven may hold the answer.
+	files             bool // The body or the answer is a file's bytes.
 }
 
-func (c *Client) send(ctx context.Context, s call) (Reply, error) {
+// The longest wait between two tries.
+const maxRetryAfter = 60
+
+func (c *Client) send(ctx context.Context, s call) ([]byte, error) {
 	raw, binary := s.body.([]byte)
 	if s.body != nil && !binary {
 		var err error
 		raw, err = json.Marshal(s.body)
 		if err != nil {
-			return Reply{}, err
+			return nil, err
 		}
 	}
-	budget := max(time.Minute, s.wait+10*time.Second)
+	target, key := c.base, c.key
+	target.Path = s.path
+	query := url.Values{}
+	for name, values := range s.query {
+		query[name] = values
+	}
+	if s.hold > 0 && s.method != http.MethodPost {
+		query.Set("wait_seconds", fmt.Sprint(s.hold))
+	}
+	if c.login != nil {
+		query.Set("project", c.login.project)
+		key = c.login.token
+	}
+	target.RawQuery = query.Encode()
+	budget := time.Minute + time.Duration(s.hold)*time.Second
 	if s.files {
 		budget = 90 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	target := c.base
-	target.Path = s.path
-	target.RawQuery = s.query.Encode()
-	key := c.key
-	if c.login != nil {
-		if !sandboxRoute(s.path) && s.path != projectPath {
-			return Reply{}, errors.New("heaven: use an API key outside the signed-in project")
-		}
-		q := target.Query()
-		if q.Has("project") && q.Get("project") != c.login.project {
-			return Reply{}, errors.New("heaven: choose the project with hvn project use")
-		}
-		q.Set("project", c.login.project)
-		target.RawQuery = q.Encode()
-		key = c.login.token
-	}
-	for attempt := 0; ; attempt++ {
+	try := func() ([]byte, *APIError) {
+		ctx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, s.method, target.String(), bytes.NewReader(raw))
 		if err != nil {
-			return Reply{}, err
+			return nil, &APIError{Code: "invalid_request", Message: err.Error()}
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Accept", "application/json")
@@ -181,102 +191,93 @@ func (c *Client) send(ctx context.Context, s call) (Reply, error) {
 			req.Header.Set("Idempotency-Key", s.key)
 		}
 		resp, err := c.http.Do(req)
+		var data []byte
 		if err == nil {
-			var reply Reply
-			reply, err = readReply(resp, s)
-			if err == nil {
-				return reply, nil
-			}
-			var api *APIError
-			if errors.As(err, &api) {
-				return Reply{}, api
-			}
+			data, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
 		}
-		// Only repeat a read or a change identified before its first send.
-		if attempt != 0 || ctx.Err() != nil || (s.key == "" && s.method != http.MethodGet) {
-			return Reply{}, unreadable(s, resp, err)
+		if err != nil {
+			why := "The connection to Heaven failed."
+			if ctx.Err() == context.DeadlineExceeded {
+				why = "Heaven did not answer in time."
+			}
+			return nil, noAnswer(why, s.key, 0, err)
+		}
+		return readAnswer(resp.StatusCode, data, s)
+	}
+	for attempt := 0; ; attempt++ {
+		data, err := try()
+		if err == nil {
+			return data, nil
+		}
+		if !err.again || attempt >= c.retries || err.RetryAfterSeconds > maxRetryAfter || ctx.Err() != nil {
+			return nil, err
+		}
+		// Callers that were refused together must not come back together.
+		step := min(500*time.Millisecond<<attempt, 5*time.Second)
+		delay := time.Duration(err.RetryAfterSeconds)*time.Second + step/2 + mathrand.N(step)
+		if ctxErr := sleep(ctx, delay); ctxErr != nil {
+			err.cause = errors.Join(ctxErr, err.cause)
+			return nil, err
 		}
 	}
 }
 
-func unreadable(s call, resp *http.Response, cause error) *APIError {
-	e := &APIError{Kind: "unknown", Message: "no usable reply; the change may have happened", RequestID: s.key, cause: cause}
-	if s.method == http.MethodGet {
-		e.Kind, e.Message = "unavailable", "no usable reply to the read"
+func readAnswer(status int, data []byte, s call) ([]byte, *APIError) {
+	ok := status >= 200 && status < 300
+	if ok && s.files && s.method == http.MethodGet {
+		return data, nil
 	}
-	if resp != nil {
-		e.Status = resp.StatusCode
-		e.ReferenceID = resp.Header.Get("Heaven-Request-Id")
+	var body struct{ Error *APIError }
+	if json.Unmarshal(data, &body) == nil && len(data) > 0 && data[0] == '{' {
+		if ok {
+			return data, nil
+		}
+		if e := body.Error; e != nil && e.Code != "" && e.Message != "" {
+			// This field alone says that the same request can be sent again.
+			e.Status, e.IdempotencyKey, e.again = status, s.key, e.RetryAfterSeconds > 0
+			return nil, e
+		}
 	}
-	return e
+	// A proxy's page, or an answer that was cut short.
+	e := noAnswer(fmt.Sprintf("HTTP %d came back without an answer from Heaven.", status), s.key, status, nil)
+	e.again = ok || status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+	return nil, e
 }
 
-func readReply(resp *http.Response, s call) (Reply, error) {
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return Reply{}, unreadable(s, resp, errors.New("redirect refused"))
+// noAnswer says what an answer that never came means. A read changed
+// nothing. A change may have been made before its answer was lost.
+func noAnswer(why, key string, status int, cause error) *APIError {
+	next := "Try again in a moment."
+	if key != "" {
+		next = "The change may or may not have been made. Send it again with idempotency key " + key + " to find out. It is never made twice."
 	}
-	var body struct {
-		Version int
-		Data    json.RawMessage
-		Error   *APIError
-	}
-	dec := json.NewDecoder(resp.Body)
-	if sandboxRoute(s.path) || (s.path == projectPath && resp.StatusCode == 200) {
-		if s.method == "GET" && s.files && resp.StatusCode == 200 {
-			raw, err := io.ReadAll(resp.Body)
-			return Reply{Data: raw}, err
+	return &APIError{Code: "no_answer", Message: why + " " + next, IdempotencyKey: key, Status: status, cause: cause, again: true}
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		// The timer and the caller's deadline can fire together.
+		if end, ok := ctx.Deadline(); ok && !time.Now().Before(end) {
+			return context.DeadlineExceeded
 		}
-		body.Version = 1
-		if resp.StatusCode >= 400 {
-			var problem struct{ Code, Error string }
-			if err := dec.Decode(&problem); err != nil {
-				return Reply{}, err
-			}
-			body.Error = &APIError{Kind: problem.Code, Message: problem.Error}
-		} else if err := dec.Decode(&body.Data); err != nil {
-			return Reply{}, err
-		}
-	} else if err := dec.Decode(&body); err != nil {
-		return Reply{}, err
+		return ctx.Err()
 	}
-	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
-		return Reply{}, errors.New("invalid data after the response")
-	}
-	ref := resp.Header.Get("Heaven-Request-Id")
-	if e := body.Error; body.Version == 1 && e != nil && e.Kind != "" && e.Message != "" {
-		e.Status, e.ReferenceID = resp.StatusCode, ref
-		if e.RequestID == "" {
-			e.RequestID = s.key
-		}
-		if e.RetryAfter == 0 {
-			if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
-				e.RetryAfter = secs
-			}
-		}
-		return Reply{}, e
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || body.Version != 1 || len(body.Data) == 0 || bytes.Equal(body.Data, []byte("null")) {
-		// A response without a Heaven envelope cannot confirm whether a change ran.
-		return Reply{}, unreadable(s, resp, fmt.Errorf("unexpected HTTP %d response", resp.StatusCode))
-	}
-	exit, _ := strconv.Atoi(resp.Header.Get("Heaven-Exit-Status"))
-	if ref == "" {
-		ref = s.key
-	}
-	return Reply{Data: body.Data, RequestID: ref, ExitStatus: exit}, nil
 }
 
 func typed[T any](ctx context.Context, c *Client, s call) (T, error) {
 	var result T
-	reply, err := c.send(ctx, s)
+	data, err := c.send(ctx, s)
 	if err != nil {
 		return result, err
 	}
-	if err := json.Unmarshal(reply.Data, &result); err != nil {
-		e := unreadable(s, nil, err)
-		e.ReferenceID = reply.RequestID
-		return result, e
+	if err := json.Unmarshal(data, &result); err != nil {
+		return result, noAnswer("Heaven's answer could not be read.", s.key, 0, err)
 	}
 	return result, nil
 }
@@ -284,13 +285,13 @@ func typed[T any](ctx context.Context, c *Client, s call) (T, error) {
 func change(path string, body any, key string) (call, error) {
 	if key == "" {
 		var err error
-		key, err = NewRequestID()
+		key, err = NewIdempotencyKey()
 		if err != nil {
 			return call{}, err
 		}
 	}
-	if len(key) > 128 || strings.ContainsAny(key, "\r\n") || strings.TrimSpace(key) != key {
-		return call{}, errors.New("heaven: invalid request ID")
+	if err := segment("idempotency key", key); err != nil {
+		return call{}, err
 	}
 	return call{method: http.MethodPost, path: path, body: body, key: key}, nil
 }
