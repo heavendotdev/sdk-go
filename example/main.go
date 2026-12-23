@@ -1,4 +1,5 @@
-// Run hvn auth login once or set HEAVEN_API_KEY.
+// Run one command in a new sandbox and delete it. If the program is killed, the
+// sandbox stops after 5 minutes. Run hvn auth login once or set HEAVEN_API_KEY.
 package main
 
 import (
@@ -17,7 +18,8 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	err = client.WithSandbox(ctx, heaven.SandboxOptions{}, func(box heaven.Sandbox) error {
+	options := heaven.SandboxOptions{StopAfterSeconds: 300}
+	err = client.WithSandbox(ctx, options, func(box heaven.Sandbox) error {
 		job, err := box.Exec(ctx, "uname -s", heaven.SandboxChange{})
 		if err != nil {
 			return err

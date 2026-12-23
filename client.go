@@ -12,12 +12,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"time"
+
+	"github.com/heavendotdev/sdk-go/internal/contract"
 )
 
 // Config selects the Heaven origin and the key sent there. Empty values use
@@ -30,7 +33,10 @@ type Config struct {
 	// MaxRetries is how many more times a request is sent when Heaven is
 	// busy or restarting, or when the connection is lost. Zero means 3, and
 	// a negative number means never. A change always carries the same
-	// idempotency key, so it is never done twice.
+	// idempotency key, so it is never done twice. Waits, streams and copies
+	// that have begun go on reading for up to 5 minutes after Heaven
+	// stopped answering, and never past their context, unless MaxRetries is
+	// negative.
 	MaxRetries int
 }
 
@@ -106,9 +112,13 @@ func NewIdempotencyKey() (string, error) {
 // answer. Branch on Code and show Message, whose wording can change. Heaven
 // can add codes, so keep a default case.
 //
-// Three codes come from the SDK itself. "no_answer" means that no usable
+// Some codes come from the SDK itself. "no_answer" means that no usable
 // answer arrived. "sandbox_failed" and "job_failed" mean that a wait ended
-// without the result it was for.
+// without the result it was for, "cleanup_failed" that a new sandbox is left
+// that did not start, "file_refused" that a copy could not be made,
+// "stdin_closed" that a command takes no more input, "stdin_offset" that you
+// must say where its input goes on, and "stdin_conflict" that these bytes do
+// not fit what was sent before or what someone else wrote.
 type APIError struct {
 	Code       string `json:"code"`
 	Message    string `json:"message"`
@@ -116,7 +126,7 @@ type APIError struct {
 	Permission string `json:"permission"` // The permission that the key lacks.
 	State      string `json:"state"`      // The state that ruled the request out.
 	Run        string `json:"run"`        // The run to look at.
-	Job        string `json:"-"`          // The command to look at.
+	Job        string `json:"-"`          // The command to look at. After an Exec with OutcomeUnknown, it may not exist.
 	Limit      int64  `json:"limit"`      // The limit that was hit.
 	// MissingMicros is how much credit is missing, in millionths of a US dollar.
 	MissingMicros int64 `json:"missing_micros"`
@@ -129,40 +139,132 @@ type APIError struct {
 	Status         int    `json:"-"` // The HTTP status, or zero when no answer arrived.
 	cause          error
 	again          bool
+	unsure         bool
+	raw            string
 }
 
 func (e *APIError) Error() string { return "heaven: " + e.Message }
 func (e *APIError) Unwrap() error { return e.cause }
 
+// OutcomeUnknown says that the change may have been made although it failed.
+// The answer to one of its tries was lost or could not be read, or Heaven
+// answered that it was unavailable, or that it sent on an earlier request with
+// this key. Code and Status are those of the last try, which can be a refusal
+// that is only about that one. It is false for a read, for what was never
+// sent, and if Heaven refused every try.
+//
+// What to do depends on Code. If it is "outcome_unknown", the sandbox itself
+// could not tell. The same key only gets that answer again, so look at the
+// files and then decide. In every other case, make the same call again with
+// the same options and this IdempotencyKey. It is never made twice, and you
+// get its result. A new key can make it twice. For Exec, Job is also the ID
+// that the command has if it was started. Read it with GetJob if the same call
+// is refused again, for example because the sandbox is paused by now.
+func (e *APIError) OutcomeUnknown() bool { return e.unsure || e.Code == "outcome_unknown" }
+
+// Raw is the refusal as Heaven sent it, a JSON object. It also has the
+// fields that this version of the SDK does not know. It is empty for an error
+// that comes from the SDK itself.
+func (e *APIError) Raw() json.RawMessage { return json.RawMessage(e.raw) }
+
+// call is a request of the contract and how the SDK sends it.
 type call struct {
-	method, path, key string
-	query             url.Values
-	body              any
-	hold              int  // Seconds that Heaven may hold the answer.
-	files             bool // The body or the answer is a file's bytes.
+	contract.Request
+	err error // Why there is no request. Nothing is sent then.
+	key string
+	// changes means that it is no read, so a lost answer leaves its outcome
+	// unknown. unsure means that an earlier request with this key did.
+	changes, unsure bool
+
+	hold  int  // Seconds that Heaven may hold the answer, as the request says.
+	files bool // The body or the answer is a file's bytes.
+	// going is part of a wait, a stream or a copy that has begun, so it
+	// outlasts a lost connection or a release of Heaven.
+	going bool
+}
+
+// request is what a function of the contract returned, as a read.
+func request(r contract.Request, err error) call { return call{Request: r, err: err} }
+
+// change makes it a change with an idempotency key.
+func (s call) change(key string) call {
+	if s.err != nil {
+		return s
+	}
+	if key == "" {
+		key, s.err = NewIdempotencyKey()
+	} else {
+		s.err = segment("idempotency key", key)
+	}
+	s.key, s.changes = key, true
+	return s
+}
+
+// changeKey is the key to send a change again with. A read has none.
+func (s call) changeKey() string {
+	if !s.changes {
+		return ""
+	}
+	return s.key
+}
+
+// noAnswer says what an answer that never came means. A read changed
+// nothing. A change may have been made before its answer was lost.
+func (s call) noAnswer(why string, status int, cause error) *APIError {
+	key, next := s.changeKey(), "Try again in a moment."
+	if key != "" {
+		next = "The change may or may not have been made. Send it again with idempotency key " + key + " to find out. It is never made twice."
+	}
+	return &APIError{Code: "no_answer", Message: why + " " + next, IdempotencyKey: key, Status: status, cause: cause, again: true, unsure: s.changes}
+}
+
+// errNameless is the cause of a no_answer about an answer that did arrive.
+var errNameless = errors.New("the answer lacks an ID or a state")
+
+// identified refuses an answer that does not say which sandbox or command it is
+// about, or what state that is in. It could run and cost money with nobody able
+// to find it. Anything else can be missing or new, as in an answer from an older
+// or a newer Heaven.
+func (s call) identified(what, id, state string) error {
+	if segment(what, id) != nil {
+		return s.noAnswer("Heaven's answer does not say which "+what+" it is about.", 0, errNameless)
+	}
+	if state == "" {
+		err := s.noAnswer("Heaven's answer does not say what "+what+" "+id+" is doing.", 0, errNameless)
+		if what == "command" {
+			err.Job = id
+		}
+		return err
+	}
+	return nil
 }
 
 // The longest wait between two tries.
 const maxRetryAfter = 60
 
+// reconnect is how long a request that is going on is sent again after the
+// first failed try.
+const reconnect = 5 * time.Minute
+
 func (c *Client) send(ctx context.Context, s call) ([]byte, error) {
-	raw, binary := s.body.([]byte)
-	if s.body != nil && !binary {
+	if s.err != nil {
+		return nil, s.err
+	}
+	raw := s.Content
+	if s.Body != nil {
 		var err error
-		raw, err = json.Marshal(s.body)
+		raw, err = json.Marshal(s.Body)
 		if err != nil {
 			return nil, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, &APIError{Code: "no_answer", Message: "The context had already ended, so nothing was sent.", IdempotencyKey: s.changeKey(), cause: err, unsure: s.unsure}
+	}
 	target, key := c.base, c.key
-	target.Path = s.path
+	target.Path = s.Path
 	query := url.Values{}
-	for name, values := range s.query {
-		query[name] = values
-	}
-	if s.hold > 0 && s.method != http.MethodPost {
-		query.Set("wait_seconds", fmt.Sprint(s.hold))
-	}
+	maps.Copy(query, s.Query)
 	if c.login != nil {
 		query.Set("project", c.login.project)
 		key = c.login.token
@@ -175,17 +277,17 @@ func (c *Client) send(ctx context.Context, s call) ([]byte, error) {
 	try := func() ([]byte, *APIError) {
 		ctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, s.method, target.String(), bytes.NewReader(raw))
+		req, err := http.NewRequestWithContext(ctx, s.Method, target.String(), bytes.NewReader(raw))
 		if err != nil {
 			return nil, &APIError{Code: "invalid_request", Message: err.Error()}
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", userAgent)
-		if binary {
-			req.Header.Set("Content-Type", "application/octet-stream")
-		} else if s.body != nil {
+		if s.Body != nil {
 			req.Header.Set("Content-Type", "application/json")
+		} else if s.Content != nil {
+			req.Header.Set("Content-Type", "application/octet-stream")
 		}
 		if s.key != "" {
 			req.Header.Set("Idempotency-Key", s.key)
@@ -201,20 +303,29 @@ func (c *Client) send(ctx context.Context, s call) ([]byte, error) {
 			if ctx.Err() == context.DeadlineExceeded {
 				why = "Heaven did not answer in time."
 			}
-			return nil, noAnswer(why, s.key, 0, err)
+			return nil, s.noAnswer(why, 0, err)
 		}
 		return readAnswer(resp.StatusCode, data, s)
 	}
+	unsure := s.unsure
+	var lost time.Time
 	for attempt := 0; ; attempt++ {
 		data, err := try()
 		if err == nil {
 			return data, nil
 		}
-		if !err.again || attempt >= c.retries || err.RetryAfterSeconds > maxRetryAfter || ctx.Err() != nil {
+		// A refusal is about this try. One before it may have made the change.
+		unsure = unsure || err.unsure
+		err.unsure = unsure
+		if lost.IsZero() {
+			lost = time.Now()
+		}
+		more := attempt < c.retries || s.going && c.retries > 0 && time.Since(lost) < reconnect
+		if !err.again || !more || err.RetryAfterSeconds > maxRetryAfter || ctx.Err() != nil {
 			return nil, err
 		}
 		// Callers that were refused together must not come back together.
-		step := min(500*time.Millisecond<<attempt, 5*time.Second)
+		step := min(500*time.Millisecond<<min(attempt, 4), 5*time.Second)
 		delay := time.Duration(err.RetryAfterSeconds)*time.Second + step/2 + mathrand.N(step)
 		if ctxErr := sleep(ctx, delay); ctxErr != nil {
 			err.cause = errors.Join(ctxErr, err.cause)
@@ -225,34 +336,33 @@ func (c *Client) send(ctx context.Context, s call) ([]byte, error) {
 
 func readAnswer(status int, data []byte, s call) ([]byte, *APIError) {
 	ok := status >= 200 && status < 300
-	if ok && s.files && s.method == http.MethodGet {
+	if ok && s.Raw {
 		return data, nil
 	}
-	var body struct{ Error *APIError }
+	var body struct{ Error json.RawMessage }
 	if json.Unmarshal(data, &body) == nil && len(data) > 0 && data[0] == '{' {
 		if ok {
 			return data, nil
 		}
-		if e := body.Error; e != nil && e.Code != "" && e.Message != "" {
-			// This field alone says that the same request can be sent again.
-			e.Status, e.IdempotencyKey, e.again = status, s.key, e.RetryAfterSeconds > 0
-			return nil, e
+		if p := contract.ReadProblem(data); p != nil {
+			return nil, refusalOf(p, string(body.Error), status, s)
 		}
 	}
 	// A proxy's page, or an answer that was cut short.
-	e := noAnswer(fmt.Sprintf("HTTP %d came back without an answer from Heaven.", status), s.key, status, nil)
-	e.again = ok || status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+	e := s.noAnswer(fmt.Sprintf("HTTP %d came back without an answer from Heaven.", status), status, nil)
+	e.again = ok || proxyFailure(status)
 	return nil, e
 }
 
-// noAnswer says what an answer that never came means. A read changed
-// nothing. A change may have been made before its answer was lost.
-func noAnswer(why, key string, status int, cause error) *APIError {
-	next := "Try again in a moment."
-	if key != "" {
-		next = "The change may or may not have been made. Send it again with idempotency key " + key + " to find out. It is never made twice."
+// proxyFailure is a status that a proxy answers with its own page when it
+// could not reach Heaven or Heaven failed for a moment, such as Cloudflare's
+// 520 to 530. Heaven's own refusals say what they are in JSON.
+func proxyFailure(status int) bool {
+	switch status {
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
 	}
-	return &APIError{Code: "no_answer", Message: why + " " + next, IdempotencyKey: key, Status: status, cause: cause, again: true}
+	return status >= 520 && status <= 530
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -270,28 +380,30 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// typed reads an answer as it is. A Heaven from before a field leaves it out,
+// and it is the zero value then.
 func typed[T any](ctx context.Context, c *Client, s call) (T, error) {
-	var result T
-	data, err := c.send(ctx, s)
-	if err != nil {
-		return result, err
-	}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return result, noAnswer("Heaven's answer could not be read.", s.key, 0, err)
-	}
-	return result, nil
+	return decoded(ctx, c, s, func(data []byte) (v T, err error) {
+		err = json.Unmarshal(data, &v)
+		return v, err
+	})
 }
 
-func change(path string, body any, key string) (call, error) {
-	if key == "" {
-		var err error
-		key, err = NewIdempotencyKey()
-		if err != nil {
-			return call{}, err
-		}
+// whole is typed for answers that had all of their fields from the start, so
+// one without them says nothing: it is no 0, no "false" and no empty list.
+func whole[T contract.Answer](ctx context.Context, c *Client, s call) (T, error) {
+	return decoded(ctx, c, s, contract.Read[T])
+}
+
+func decoded[T any](ctx context.Context, c *Client, s call, read func([]byte) (T, error)) (T, error) {
+	data, err := c.send(ctx, s)
+	if err != nil {
+		var none T
+		return none, err
 	}
-	if err := segment("idempotency key", key); err != nil {
-		return call{}, err
+	v, err := read(data)
+	if err != nil {
+		return v, s.noAnswer("Heaven's answer could not be read.", 0, err)
 	}
-	return call{method: http.MethodPost, path: path, body: body, key: key}, nil
+	return v, nil
 }

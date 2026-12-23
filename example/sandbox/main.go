@@ -43,7 +43,7 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	}
 	memory := os.Getenv("HEAVEN_TEST_MEMORY_SIZE")
 	labels := map[string]string{"test": "smoke"}
-	opts := heaven.SandboxOptions{Size: memory, IdempotencyKey: "smoke-" + id, StopAfterSeconds: 60, Labels: labels, Detached: true}
+	opts := heaven.SandboxOptions{Size: memory, IdempotencyKey: "smoke-" + id, StopAfterSeconds: 60, Labels: labels}
 	accepted, err := c.CreateSandbox(ctx, opts)
 	if err != nil {
 		return err
@@ -54,6 +54,7 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 		_, endErr := accepted.Delete(cleanup, heaven.SandboxChange{})
 		err = errors.Join(err, endErr)
 	}()
+	opts.Detached = true
 	retry, err := c.CreateSandbox(ctx, opts)
 	if err != nil {
 		return err
@@ -61,7 +62,7 @@ func smoke(ctx context.Context, c *heaven.Client) (err error) {
 	if retry.ID != accepted.ID || retry.Run != accepted.Run {
 		return errors.New("create retry changed target")
 	}
-	if _, err = accepted.Wait(ctx); err != nil {
+	if _, err = retry.Wait(ctx); err != nil {
 		return err
 	}
 	box, err := c.GetRun(ctx, accepted.Run)

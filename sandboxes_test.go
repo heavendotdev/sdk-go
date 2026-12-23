@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ var hang = reply{status: -1}
 
 type fake struct {
 	*heaven.Client
+	mu     sync.Mutex // A copy sends several requests at once.
 	seen   []seen
 	answer func(seen) reply
 }
@@ -54,11 +56,13 @@ func (f *fake) RoundTrip(r *http.Request) (*http.Response, error) {
 		body, _ = io.ReadAll(r.Body)
 	}
 	h := seen{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Idempotency-Key"), r.Header.Get("Content-Type"), string(body), time.Now()}
-	f.seen = append(f.seen, h)
 	if r.URL.Host != "localhost" || r.Header.Get("Authorization") != "Bearer test-only" {
 		panic("the key went to " + r.URL.String())
 	}
+	f.mu.Lock()
+	f.seen = append(f.seen, h)
 	a := f.answer(h)
+	f.mu.Unlock()
 	switch a {
 	case reply{}:
 		return nil, errors.New("connection reset")
@@ -139,6 +143,15 @@ func same(t *testing.T, got, want any) {
 	}
 }
 
+// sameJSON compares requests by what they say, not by the order of fields.
+func sameJSON(t *testing.T, got, want string) {
+	t.Helper()
+	var a, b any
+	if json.Unmarshal([]byte(got), &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
 func apiError(t *testing.T, err error) heaven.APIError {
 	t.Helper()
 	var e *heaven.APIError
@@ -163,9 +176,6 @@ func TestRetries(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			withClock(t, func(t *testing.T) {
-				if clockSlop > 0 {
-					t.Skip("takes real time before Go 1.25")
-				}
 				failures := 3
 				var f *fake
 				f = serve(t, func(seen) reply {
@@ -230,7 +240,7 @@ func TestCreateWaitsForItsOwnRun(t *testing.T) {
 		if err != nil || box.State != "running" || !box.CreatedAt.Equal(time.Date(2026, 12, 21, 17, 20, 4, 0, time.UTC)) || box.StopAt != nil {
 			t.Fatal(box, err)
 		}
-		same(t, f.seen[0].Body, `{"name":"web","size":"small","stop_after_seconds":60,"idle_timeout_seconds":0,"labels":{"team":"web"},"budget_micros":5,"outbound":"off"}`)
+		sameJSON(t, f.seen[0].Body, `{"name":"web","size":"small","stop_after_seconds":60,"idle_timeout_seconds":0,"labels":{"team":"web"},"budget_micros":5,"outbound":"off"}`)
 		same(t, f.seen[0].Key, "k")
 		same(t, lines(f.seen), []string{"POST /v2/sandboxes", "GET /v2/runs/r1?wait_seconds=20", "GET /v2/runs/r1?wait_seconds=20"})
 	})
@@ -360,7 +370,8 @@ func TestEachChangeEndsInItsOwnState(t *testing.T) {
 		if done, err := c.change(box); err != nil || done.State != c.goal {
 			t.Fatal(c.action, done, err)
 		}
-		same(t, []string{f.seen[1].line(), f.seen[1].Body}, []string{"POST /v2/sandboxes/s/" + c.action, c.body})
+		same(t, f.seen[1].line(), "POST /v2/sandboxes/s/"+c.action)
+		sameJSON(t, f.seen[1].Body, c.body)
 		last, err := c.change(box)
 		same(t, apiError(t, err).Message, "Sandbox s is failed, not "+c.goal+". Heaven could not start it.")
 		same(t, last.Reason.Code, "start_failed")
@@ -374,9 +385,6 @@ func TestEachChangeEndsInItsOwnState(t *testing.T) {
 
 func TestExecWaitsForAsLongAsTheCommandRuns(t *testing.T) {
 	withClock(t, func(t *testing.T) {
-		if clockSlop > 0 {
-			t.Skip("takes real time before Go 1.25")
-		}
 		began := time.Now()
 		var f *fake
 		f = serve(t, func(r seen) reply {
@@ -429,7 +437,7 @@ func TestDeadlineEndsOnlyTheWait(t *testing.T) {
 		defer cancel()
 		end, _ := ctx.Deadline()
 		last, err := box.Exec(ctx, "sleep 9", heaven.SandboxChange{})
-		if err != context.DeadlineExceeded || last.State != "running" || time.Since(end) > clockSlop {
+		if err != context.DeadlineExceeded || last.State != "running" || time.Since(end) > 0 {
 			t.Fatal(last, err, time.Since(end))
 		}
 		if !strings.Contains(f.seen[1].Body, `"wait_seconds":2`) {
@@ -477,9 +485,6 @@ func TestListReadsEveryPage(t *testing.T) {
 
 func TestSnapshotWaitsForTheSave(t *testing.T) {
 	withClock(t, func(t *testing.T) {
-		if clockSlop > 0 {
-			t.Skip("takes real time before Go 1.25")
-		}
 		uploads := 9
 		f := serve(t, func(r seen) reply {
 			switch {
@@ -529,12 +534,12 @@ func TestFilesTransfersAndPreviews(t *testing.T) {
 	if out, err := box.Transfer(context.Background(), step, "r", []byte{1}); err != nil || !bytes.Equal(out.Data, []byte{255, 0}) {
 		t.Fatal(out, err)
 	}
-	same(t, f.seen[3].Body, `{"data":"AQ==","run":"r","transfer":{"id":"t","path":"/work/a","direction":"download","step":"chunk"}}`)
+	sameJSON(t, f.seen[3].Body, `{"data":"AQ==","run":"r","transfer":{"id":"t","path":"/work/a","direction":"download","step":"chunk"}}`)
 	preview, err := box.Preview(context.Background(), 3000, heaven.PreviewOptions{Visibility: "link", ExpiresInSeconds: 60})
 	if err != nil || preview.ExpiresAt == nil {
 		t.Fatal(preview, err)
 	}
-	same(t, f.seen[4].Body, `{"expires_in_seconds":60,"port":3000,"visibility":"link"}`)
+	sameJSON(t, f.seen[4].Body, `{"expires_in_seconds":60,"port":3000,"visibility":"link"}`)
 	if ok, err := box.Withdraw(context.Background(), preview.Name, preview.Revision, ""); !ok || err != nil {
 		t.Fatal(ok, err)
 	}

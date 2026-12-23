@@ -1,9 +1,6 @@
-//go:build go1.25
-
 package heaven_test
 
 import "testing/synctest"
 
-const clockSlop = 0
-
+// Each test with a clock runs on a fake one, so it takes no real time.
 var withClock = synctest.Test
