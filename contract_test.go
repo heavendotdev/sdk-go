@@ -138,7 +138,7 @@ var publicCalls = map[string]publicCall{
 	},
 	"update": func(ctx context.Context, t *testing.T, _ *heaven.Client, box heaven.Sandbox, e example) (any, error) {
 		f := read[contract.UpdateFields](t, e.Fields)
-		return box.Update(ctx, heaven.SandboxTimers{IdleTimeoutSeconds: f.IdleTimeoutSeconds, StopAfterSeconds: f.StopAfterSeconds})
+		return box.Update(ctx, heaven.SandboxTimers{IdleTimeoutSeconds: f.IdleTimeoutSeconds, StopAfterSeconds: f.StopAfterSeconds, Labels: f.Labels})
 	},
 	"cancel": func(ctx context.Context, t *testing.T, _ *heaven.Client, box heaven.Sandbox, e example) (any, error) {
 		return box.Cancel(ctx, "")
@@ -596,7 +596,7 @@ func TestRefusalsFollowTheContract(t *testing.T) {
 				f := serve(t, func(seen) reply { return answer(r.Status, fields{"error": said}, nil) })
 				_, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{IdempotencyKey: "k"})
 				e := apiError(t, err)
-				same(t, []any{e.Status, e.IdempotencyKey, len(f.seen)}, []any{r.Status, "k", map[bool]int{true: 4, false: 1}[r.Again]})
+				same(t, []any{e.Status, e.IdempotencyKey, len(f.seen)}, []any{r.Status, "k", map[bool]int{true: 6, false: 1}[r.Again]})
 				var shows map[string]any
 				text, _ := json.Marshal(e)
 				json.Unmarshal(text, &shows)

@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,13 +35,16 @@ import (
 type Report struct {
 	Files   int64    // files and links
 	Left    int64    // those of a stream that this computer cannot hold
-	Skipped []string // their names, and sockets, pipes and devices, which no copy can carry
+	Skipped []string // their names, names this computer cannot give a file, and sockets, pipes and devices
 	Changed []string // files that were written to while they were read
 }
 
 const maxNamed = 20
 
 func name(list *[]string, s string) {
+	if !utf8.ValidString(s) {
+		s = strconv.Quote(s) // so that it can be typed
+	}
 	if len(*list) < maxNamed {
 		*list = append(*list, s)
 	}
@@ -60,6 +64,10 @@ const (
 	ReasonType     = "is not a file or a folder"
 )
 
+// nameRecord carries the name of a file that is copied by itself, so that it
+// can go into a folder under that name. Builds from before ignore it.
+const nameRecord = "HEAVEN.name"
+
 // Files up to this size are read before they are sent, so one that changes
 // meanwhile is read again.
 const smallFile = 1 << 20
@@ -70,7 +78,15 @@ const settled = 20 * time.Millisecond
 
 // Pack writes the file or folder at source, which it opens as any program
 // would. It never follows a link inside the folder.
-func Pack(w io.Writer, source string) (Report, error) {
+func Pack(w io.Writer, source string) (Report, error) { return pack(w, source, "") }
+
+// PackNamed is Pack that also gives the name of a file by itself, so that the
+// other side can put it into a folder.
+func PackNamed(w io.Writer, source string) (Report, error) {
+	return pack(w, source, filepath.Base(source))
+}
+
+func pack(w io.Writer, source, name string) (Report, error) {
 	var r Report
 	z, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
 	if err != nil {
@@ -89,6 +105,7 @@ func Pack(w io.Writer, source string) (Report, error) {
 		defer p.root.Close()
 		err = p.dir(".", st)
 	case st.Mode().IsRegular():
+		p.name = name
 		var f *os.File
 		if f, err = os.Open(source); err == nil {
 			err = p.file(".", f, st)
@@ -104,6 +121,7 @@ type packer struct {
 	root   *os.Root
 	tar    *tar.Writer
 	report *Report
+	name   string // of a file by itself
 }
 
 func (p *packer) header(name string, kind byte, st fs.FileInfo) *tar.Header {
@@ -111,7 +129,11 @@ func (p *packer) header(name string, kind byte, st fs.FileInfo) *tar.Header {
 	if filepath.Separator != '/' {
 		mode &= 0755 // Windows calls every file writable for everybody
 	}
-	return &tar.Header{Name: name, Typeflag: kind, Mode: int64(mode), ModTime: st.ModTime().Truncate(time.Microsecond), Format: tar.FormatPAX}
+	h := &tar.Header{Name: name, Typeflag: kind, Mode: int64(mode), ModTime: st.ModTime().Truncate(time.Microsecond), Format: tar.FormatPAX}
+	if name == "." && p.name != "" {
+		h.PAXRecords = map[string]string{nameRecord: p.name}
+	}
+	return h
 }
 
 func (p *packer) dir(dir string, st fs.FileInfo) error {
@@ -131,7 +153,8 @@ func (p *packer) dir(dir string, st fs.FileInfo) error {
 	for _, base := range names {
 		child := path.Join(dir, base)
 		if !validName(child) {
-			return &Error{ReasonName, child}
+			name(&p.report.Skipped, child)
+			continue
 		}
 		st, err := p.root.Lstat(child)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -282,10 +305,38 @@ func (p *packer) done(child string, unchanged bool) {
 	}
 }
 
+// safeName is a name that a stream may carry: one below its folder.
+func safeName(s string) bool {
+	return path.Clean(s) == s && !path.IsAbs(s) && s != "." && s != ".." && !strings.HasPrefix(s, "../") &&
+		!strings.ContainsRune(s, 0)
+}
+
+// validName is a safe name that this computer can give a file.
 func validName(s string) bool {
-	return filepath.IsLocal(filepath.FromSlash(s)) && !strings.ContainsRune(s, 0) && path.Clean(s) == s &&
+	return safeName(s) && filepath.IsLocal(filepath.FromSlash(s)) &&
 		(filepath.Separator == '/' || !strings.ContainsAny(s, `\:`)) &&
 		(runtime.GOOS != "darwin" || utf8.ValidString(s))
+}
+
+// Into is where a stream goes. A file by itself goes into a folder that is
+// at target already, as cp puts it: under name, or if that is empty, under
+// the name that the stream gives.
+func Into(r io.Reader, target, name string) string {
+	t, err := reader(r)
+	if err != nil {
+		return target
+	}
+	h, err := t.Next()
+	if err != nil || h.Typeflag != tar.TypeReg {
+		return target
+	}
+	if name == "" {
+		name = h.PAXRecords[nameRecord]
+	}
+	if st, err := os.Stat(target); err != nil || !st.IsDir() || strings.Contains(name, "/") || !validName(name) {
+		return target
+	}
+	return filepath.Join(target, name)
 }
 
 // Plan is what a stream would write. Nothing has changed yet.
@@ -336,7 +387,7 @@ func Check(r io.Reader, target string) (Plan, error) {
 					return plan, err
 				}
 			}
-		} else if root != nil && h.Typeflag != tar.TypeDir {
+		} else if root != nil && h.Typeflag != tar.TypeDir && validName(child) {
 			if empty, err := emptyFolder(root, child); err != nil {
 				return plan, err
 			} else if !empty {
@@ -391,7 +442,7 @@ func entry(h *tar.Header, child string, first bool, kinds map[string]byte) error
 	if !ok || h.Size < 0 {
 		return &Error{ReasonInvalid, child}
 	}
-	if !first && !validName(child) {
+	if !first && !safeName(child) {
 		return &Error{ReasonName, child}
 	}
 	return nil
@@ -490,7 +541,7 @@ func Unpack(r io.Reader, target string) (Report, error) {
 			return report, err
 		}
 		kinds[child], h.Name = h.Typeflag, child
-		if left[path.Dir(child)] {
+		if left[path.Dir(child)] || !validName(child) {
 			leave(h)
 			continue
 		}

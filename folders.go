@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,6 +26,10 @@ const copyChunk = 512 << 10
 // How many chunks are on their way at once, which makes a copy over a long
 // line fast.
 const copyWindow = 4
+
+// How far past the first gap the sandbox takes a chunk of an upload. It
+// refuses one further on until the late one is there.
+const copyAhead = 16 * copyChunk
 
 // SandboxCopy is what Upload or Download copied.
 type SandboxCopy struct {
@@ -198,17 +203,22 @@ func (f *folderCopy) upload(ctx context.Context, pack func(io.Writer) (folder.Re
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &chunker{ctx: ctx, cancel: cancel, copy: f, sum: sha256.New(), slots: make(chan struct{}, copyWindow)}
+	c := &chunker{ctx: ctx, cancel: cancel, copy: f, sum: sha256.New(), ended: make(chan struct{}, 1)}
 	report, err := pack(c)
 	if err == nil {
 		err = c.flush()
 	}
 	if err != nil {
+		// Read before the chunks still on their way are canceled, which would
+		// hide why: a file that cannot be read, say.
+		if failure := c.failure(); failure != nil {
+			err = failure
+		}
 		cancel()
 	}
 	c.sending.Wait()
-	if failure := c.failure(); failure != nil {
-		err = failure
+	if err == nil {
+		err = c.failure()
 	}
 	if err != nil {
 		return report, err
@@ -228,11 +238,39 @@ type chunker struct {
 	copy    *folderCopy
 	sum     hash.Hash
 	part    []byte
-	offset  int64 // where part begins
-	slots   chan struct{}
+	offset  int64         // where part begins
+	ended   chan struct{} // some chunk has its answer
 	sending sync.WaitGroup
 	mu      sync.Mutex
+	open    []int64 // the offsets on their way, oldest first
 	err     error
+}
+
+// place takes a place for the chunk at offset if it can go now. It never
+// goes further past the oldest one on its way than the sandbox takes it.
+func (c *chunker) place(offset int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.open) >= copyWindow || len(c.open) > 0 && offset-c.open[0] > copyAhead {
+		return c.err != nil
+	}
+	c.open = append(c.open, offset)
+	return true
+}
+
+// done gives the place of the chunk at offset back.
+func (c *chunker) done(offset int64, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.open = slices.DeleteFunc(c.open, func(at int64) bool { return at == offset })
+	if c.err == nil && err != nil {
+		c.err = err
+		c.cancel()
+	}
+	select {
+	case c.ended <- struct{}{}:
+	default:
+	}
 }
 
 func (c *chunker) failure() error {
@@ -262,27 +300,21 @@ func (c *chunker) flush() error {
 	if len(part) == 0 {
 		return c.failure()
 	}
-	select {
-	case c.slots <- struct{}{}:
-	case <-c.ctx.Done():
-		return errors.Join(c.failure(), c.ctx.Err())
+	for !c.place(offset) {
+		select {
+		case <-c.ended:
+		case <-c.ctx.Done():
+			return errors.Join(c.failure(), c.ctx.Err())
+		}
 	}
 	if err := c.failure(); err != nil {
-		<-c.slots
 		return err
 	}
 	c.sending.Add(1)
 	go func() {
 		defer c.sending.Done()
-		defer func() { <-c.slots }()
-		if _, err := c.copy.step(c.ctx, "chunk", offset, "", part); err != nil {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if c.err == nil {
-				c.err = err
-				c.cancel()
-			}
-		}
+		_, err := c.copy.step(c.ctx, "chunk", offset, "", part)
+		c.done(offset, err)
 	}()
 	return nil
 }

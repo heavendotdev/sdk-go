@@ -369,6 +369,48 @@ func TestDownloadNeverWritesThroughALocalLink(t *testing.T) {
 	}
 }
 
+// The sandbox takes a chunk only up to 16 past the first gap. While the first
+// one gets no answer, the others stay within that.
+func TestUploadStaysInTheWindow(t *testing.T) {
+	withClock(t, func(t *testing.T) {
+		const chunk, window = 512 << 10, 16 * 512 << 10
+		local := filepath.Join(t.TempDir(), "big")
+		big := make([]byte, 40*chunk)
+		rand.Read(big)
+		write(t, local, string(big), 0o644)
+		disk := newDisk(t)
+		arrived, late := map[int64]bool{}, false
+		var size, farthest int64
+		disk.on = func(step string, offset int64) (reply, bool) {
+			if step != "chunk" {
+				return reply{}, false
+			}
+			if offset == 0 && !late {
+				late = true
+				return hang, true
+			}
+			farthest = max(farthest, offset-size)
+			if offset > size+window {
+				return refusal(409, "file_refused", nil), true
+			}
+			for arrived[offset] = true; arrived[size]; {
+				size += chunk
+			}
+			return reply{}, false
+		}
+		box := running(t, serve(t, disk.answer))
+		if _, err := box.Upload(context.Background(), local, "/work/big"); err != nil {
+			t.Fatal(err)
+		}
+		if farthest != window {
+			t.Fatalf("went %d chunks past the late one", farthest/chunk)
+		}
+		if got, err := os.ReadFile(filepath.Join(disk.root, "work", "big")); err != nil || !bytes.Equal(got, big) {
+			t.Fatal("the copy differs", err)
+		}
+	})
+}
+
 // Ending ctx ends a copy. The sandbox forgets it, and neither side changes.
 func TestInterruptedCopyChangesNothing(t *testing.T) {
 	for _, direction := range []string{"upload", "download"} {
@@ -411,6 +453,26 @@ func TestInterruptedCopyChangesNothing(t *testing.T) {
 			leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(back), ".heaven-*"))
 			same(t, len(leftovers), 0)
 		})
+	}
+}
+
+// A file that cannot be read ends an upload while a chunk is on its way. The
+// reason is that file, not the chunk that was given up for it.
+func TestUploadSaysWhyItStopped(t *testing.T) {
+	local := t.TempDir()
+	big := make([]byte, 1<<20) // two chunks, fewer than go at once
+	rand.Read(big)
+	os.WriteFile(filepath.Join(local, "a"), big, 0o600)
+	os.WriteFile(filepath.Join(local, "b"), []byte("secret"), 0)
+	if f, err := os.Open(filepath.Join(local, "b")); err == nil {
+		f.Close()
+		t.Skip("this user reads every file")
+	}
+	disk := newDisk(t)
+	disk.on = func(step string, offset int64) (reply, bool) { return hang, step == "chunk" }
+	f := serve(t, disk.answer)
+	if _, err := running(t, f).Upload(context.Background(), local, "/work/fresh"); !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
 	}
 }
 

@@ -141,17 +141,17 @@ func TestOutcomeUnknown(t *testing.T) {
 		tries   int
 		unknown bool
 	}{
-		"unavailable to the end":        {[]reply{unavailable}, "unavailable", 503, 4, true},
+		"unavailable to the end":        {[]reply{unavailable}, "unavailable", 503, 6, true},
 		"unavailable without a wait":    {[]reply{refusal(503, "unavailable", nil)}, "unavailable", 503, 1, true},
-		"lost to the end":               {[]reply{lost}, "no_answer", 0, 4, true},
-		"lost, then too many requests":  {[]reply{lost, tooMany}, "too_many_requests", 429, 4, true},
+		"lost to the end":               {[]reply{lost}, "no_answer", 0, 6, true},
+		"lost, then too many requests":  {[]reply{lost, tooMany}, "too_many_requests", 429, 6, true},
 		"lost, then refused":            {[]reply{lost, noCredit}, "insufficient_credit", 402, 2, true},
 		"cut short, then refused":       {[]reply{{200, `{"sand`}, noCredit}, "insufficient_credit", 402, 2, true},
 		"a proxy's page, then refused":  {[]reply{{502, "<html>"}, noCredit}, "insufficient_credit", 402, 2, true},
 		"unavailable, then refused":     {[]reply{unavailable, tooMany, noCredit}, "insufficient_credit", 402, 3, true},
 		"a code from a newer Heaven":    {[]reply{lost, refusal(418, "new", nil)}, "new", 418, 2, true},
 		"refused":                       {[]reply{noCredit}, "insufficient_credit", 402, 1, false},
-		"too many requests to the end":  {[]reply{tooMany}, "too_many_requests", 429, 4, false},
+		"too many requests to the end":  {[]reply{tooMany}, "too_many_requests", 429, 6, false},
 		"too many requests, then other": {[]reply{tooMany, noCredit}, "insufficient_credit", 402, 2, false},
 	} {
 		for name, call := range changesOf {

@@ -93,6 +93,22 @@ var ProblemCodes = map[string]int{
 	"unavailable":               503,
 }
 
+// Agents are the variables that coding agents set for the programs they run,
+// and the agents' names.
+var Agents = [][2]string{
+	{"CLAUDECODE", "claude-code"},
+	{"CODEX_THREAD_ID", "codex"},
+	{"CODEX_SESSION_ID", "codex"},
+	{"CODEX_SANDBOX", "codex"},
+	{"CURSOR_AGENT", "cursor"},
+	{"GEMINI_CLI", "gemini-cli"},
+	{"COPILOT_AGENT_SESSION_ID", "copilot"},
+	{"OPENCODE", "opencode"},
+	{"OPENCODE_SESSION_ID", "opencode"},
+	{"CLINE_ACTIVE", "cline"},
+	{"GOOSE_TERMINAL", "goose"},
+}
+
 // Request is one request. Query and Body hold only what is sent.
 type Request struct {
 	Operation, Method, Path string
@@ -396,8 +412,9 @@ func ResumeRequest(sandbox string, fields ResumeFields) (Request, error) {
 
 // UpdateFields are the fields of UpdateRequest.
 type UpdateFields struct {
-	IdleTimeoutSeconds *int `json:"idle_timeout_seconds,omitzero"`
-	StopAfterSeconds   *int `json:"stop_after_seconds,omitzero"`
+	IdleTimeoutSeconds *int              `json:"idle_timeout_seconds,omitzero"`
+	Labels             map[string]string `json:"labels,omitzero"`
+	StopAfterSeconds   *int              `json:"stop_after_seconds,omitzero"`
 }
 
 // UpdateRequest is PATCH /v2/sandboxes/{sandbox}.

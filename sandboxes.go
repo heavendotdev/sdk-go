@@ -198,16 +198,19 @@ type SandboxStartOptions struct {
 	Detached            bool   `json:"-"`
 }
 
-// SandboxTimers is when a sandbox pauses or stops by itself. A nil field
-// stays as it is.
+// SandboxTimers is what Update changes: when a sandbox pauses or stops by
+// itself, and its labels. A nil field stays as it is.
 type SandboxTimers struct {
 	// IdleTimeoutSeconds pauses it after this long without use. A pointer to
 	// 0 means never. It stays with the sandbox.
 	IdleTimeoutSeconds *int `json:"idle_timeout_seconds,omitempty"`
 	// StopAfterSeconds stops it this long after it started to run and keeps
 	// its files. A pointer to 0 removes the end time. It holds for one run.
-	StopAfterSeconds *int   `json:"stop_after_seconds,omitempty"`
-	IdempotencyKey   string `json:"-"`
+	StopAfterSeconds *int `json:"stop_after_seconds,omitempty"`
+	// Labels are the labels to change. A value sets that label and "" removes
+	// it. The other labels stay.
+	Labels         map[string]string `json:"labels,omitempty"`
+	IdempotencyKey string            `json:"-"`
 }
 
 // SandboxForkOptions holds the options of Fork.
@@ -792,9 +795,10 @@ func (s Sandbox) Resume(ctx context.Context, opts SandboxStartOptions) (Sandbox,
 	return s.lifecycle(ctx, req, "running", SandboxChange{IdempotencyKey: opts.IdempotencyKey, Detached: opts.Detached})
 }
 
-// Update changes when this sandbox pauses or stops by itself, at any time.
+// Update changes this sandbox's labels, or when it pauses or stops by itself,
+// at any time.
 func (s Sandbox) Update(ctx context.Context, timers SandboxTimers) (Sandbox, error) {
-	req := request(contract.UpdateRequest(s.ID, contract.UpdateFields{IdleTimeoutSeconds: timers.IdleTimeoutSeconds, StopAfterSeconds: timers.StopAfterSeconds}))
+	req := request(contract.UpdateRequest(s.ID, contract.UpdateFields{IdleTimeoutSeconds: timers.IdleTimeoutSeconds, StopAfterSeconds: timers.StopAfterSeconds, Labels: timers.Labels}))
 	return s.client.sandbox(ctx, req.change(timers.IdempotencyKey), "")
 }
 

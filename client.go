@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/heavendotdev/sdk-go/internal/contract"
@@ -31,7 +32,7 @@ type Config struct {
 	APIKey    string
 	Transport http.RoundTripper
 	// MaxRetries is how many more times a request is sent when Heaven is
-	// busy or restarting, or when the connection is lost. Zero means 3, and
+	// busy or restarting, or when the connection is lost. Zero means 5, and
 	// a negative number means never. A change always carries the same
 	// idempotency key, so it is never done twice. Waits, streams and copies
 	// that have begun go on reading for up to 5 minutes after Heaven
@@ -68,10 +69,17 @@ func New(cfg Config) (*Client, error) {
 				return nil, err
 			}
 			cfg.BaseURL = "https://" + login.host
-		} else if key == "" {
-			return nil, errors.New("heaven: set HEAVEN_API_KEY or Config.APIKey")
 		}
 		cfg.APIKey = key
+	}
+	// A key read from a file often ends in a newline. An error about any
+	// other character must not repeat the key.
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	if login == nil && cfg.APIKey == "" {
+		return nil, errors.New("heaven: set HEAVEN_API_KEY or Config.APIKey")
+	}
+	if strings.ContainsFunc(cfg.APIKey, func(r rune) bool { return r < '!' || r > '~' }) {
+		return nil, errors.New("heaven: the project key has a space or another character that keys do not have. Copy the key again")
 	}
 	if cfg.BaseURL == "" {
 		domain := os.Getenv("HEAVEN_DOMAIN")
@@ -89,7 +97,8 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("heaven: HTTP requires a loopback address")
 	}
 	if cfg.MaxRetries == 0 {
-		cfg.MaxRetries = 3
+		// Together at least 6 seconds, which outlasts a restart of the API.
+		cfg.MaxRetries = 5
 	}
 	httpClient := &http.Client{
 		Transport:     cfg.Transport,
@@ -283,7 +292,11 @@ func (c *Client) send(ctx context.Context, s call) ([]byte, error) {
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", userAgent)
+		agent, untracked := about(os.Getenv)
+		req.Header.Set("User-Agent", agent)
+		if untracked {
+			req.Header.Set("DNT", "1")
+		}
 		if s.Body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		} else if s.Content != nil {

@@ -176,7 +176,7 @@ func TestRetries(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			withClock(t, func(t *testing.T) {
-				failures := 3
+				failures := 5
 				var f *fake
 				f = serve(t, func(seen) reply {
 					if len(f.seen) <= failures {
@@ -187,8 +187,8 @@ func TestRetries(t *testing.T) {
 				if box, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{Name: "web"}); err != nil || box.State != "running" {
 					t.Fatal(box, err)
 				}
-				same(t, len(f.seen), 4)
-				for i, step := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second} {
+				same(t, len(f.seen), 6)
+				for i, step := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second} {
 					before, r := f.seen[i], f.seen[i+1]
 					if waited := r.At.Sub(before.At) - c.asked; waited < step/2 || waited > step*3/2 {
 						t.Errorf("wait %d was %v", i+1, waited)
@@ -200,7 +200,7 @@ func TestRetries(t *testing.T) {
 				failures, f.seen = 100, nil
 				_, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{IdempotencyKey: "mine"})
 				same(t, apiError(t, err).IdempotencyKey, "mine")
-				same(t, len(f.seen), 4)
+				same(t, len(f.seen), 6)
 			})
 		})
 	}
