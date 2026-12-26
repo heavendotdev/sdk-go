@@ -9,7 +9,7 @@ import (
 
 // Version is this module's release. Its repository's tag is vVersion, made
 // when the release is published (sdk/RELEASING.md).
-const Version = "0.12.1"
+const Version = "0.12.2"
 
 // about is the User-Agent, which says which SDK, system, Go and coding agent
 // send a request, or only the SDK after DO_NOT_TRACK.

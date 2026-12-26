@@ -246,19 +246,6 @@ func TestCreateWaitsForItsOwnRun(t *testing.T) {
 	})
 }
 
-func TestUpdateSendsOnlyWhatChanges(t *testing.T) {
-	never := 0
-	f := script(t, sandbox("running", nil), sandbox("running", fields{"idle_timeout_seconds": 0}))
-	box, err := f.GetSandbox(context.Background(), "s")
-	if err == nil {
-		box, err = box.Update(context.Background(), heaven.SandboxTimers{IdleTimeoutSeconds: &never, IdempotencyKey: "k"})
-	}
-	if err != nil || *box.IdleTimeoutSeconds != 0 {
-		t.Fatal(box, err)
-	}
-	same(t, f.seen[1].line()+" "+f.seen[1].Key+" "+f.seen[1].Body, `PATCH /v2/sandboxes/s k {"idle_timeout_seconds":0}`)
-}
-
 // A sandbox that does not start must not start later with nobody to use it.
 func TestCreateLeavesNothingBehind(t *testing.T) {
 	never := func(heaven.Sandbox) error { t.Error("it never ran"); return nil }

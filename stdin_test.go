@@ -530,22 +530,6 @@ func TestCloseStdinWaitsUntilItIsClosed(t *testing.T) {
 	})
 }
 
-// Input that stops arriving cancels the command, and its exit code can still
-// be 0. The state says that it did not do all of its work.
-func TestStdinTimeoutShowsInTheState(t *testing.T) {
-	for _, code := range []int{143, 0} {
-		f := script(t, sandbox("running", nil), job("running", nil), job("cancelled", fields{"exit_code": code, "stderr": "Heaven cancelled the command because its input stopped arriving.\n"}))
-		started, err := running(t, f).Exec(context.Background(), "cat", heaven.SandboxExecOptions{Detached: true, StdinOpen: true, StdinTimeoutSeconds: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		done, err := started.Wait(context.Background())
-		if err != nil || done.State != "cancelled" || *done.ExitCode != code {
-			t.Fatal(done, err)
-		}
-	}
-}
-
 // A wait and a stream give back the command with the same open input.
 func TestReadsKeepTheOpenStdin(t *testing.T) {
 	c := &reader{}

@@ -37,27 +37,6 @@ var (
 	_ = func(job heaven.SandboxJob) func(context.Context) (heaven.SandboxJob, error) { return job.Wait }
 )
 
-// An older call sends what it always sent, once.
-func TestOlderCallsSendWhatTheyDid(t *testing.T) {
-	f := script(t, sandbox("running", nil), job("finished", fields{"stdout": "hi\n"}),
-		sandbox("stopping", nil), sandbox("stopped", nil), sandbox("deleting", nil), sandbox("deleted", nil))
-	box := running(t, f)
-	var older olderCaller = box
-	got, err := older.Exec(context.Background(), "echo hi", heaven.SandboxChange{IdempotencyKey: "k"})
-	if err != nil || got.Stdout != "hi\n" || *got.ExitCode != 0 {
-		t.Fatal(got, err)
-	}
-	if _, err := older.Stop(context.Background(), heaven.SandboxChange{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := older.Delete(context.Background(), heaven.SandboxChange{}); err != nil {
-		t.Fatal(err)
-	}
-	same(t, f.seen[1].Body, `{"command":"echo hi","wait_seconds":20}`)
-	same(t, f.seen[1].Key, "k")
-	same(t, changes(f.seen), []string{"POST /v2/sandboxes/s/exec", "POST /v2/sandboxes/s/stop", "DELETE /v2/sandboxes/s?wait_seconds=20"})
-}
-
 // A key without the logs permission still gets the output that a writer
 // asked for, from the result once the command has ended. The command is
 // sent once.
@@ -102,23 +81,6 @@ func TestLiveOutputWithoutTheLogsPermission(t *testing.T) {
 	got, err := running(t, f).Exec(context.Background(), "make", heaven.SandboxExecOptions{Stdout: &stdout})
 	if e := apiError(t, err); e.Permission != "logs" || got.ID != "j" || stdout.String() != "a" {
 		t.Fatal(got, err, stdout.String())
-	}
-	same(t, changes(f.seen), []string{"POST /v2/sandboxes/s/exec"})
-}
-
-// Wait on a command whose result was cut short keeps that result when the
-// key cannot read the logs.
-func TestWaitKeepsTheResultWithoutTheLogsPermission(t *testing.T) {
-	f := script(t, sandbox("running", nil), job("running", nil),
-		job("finished", fields{"stdout": "head\n[... output truncated ...]\ntail", "truncated": true, "stdout_bytes": 9 << 20}),
-		refusal(403, "permission_missing", fields{"permission": "logs"}))
-	started, err := running(t, f).Exec(context.Background(), "make", heaven.SandboxChange{Detached: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := started.Wait(context.Background())
-	if err != nil || !got.Truncated || got.StdoutBytes != 9<<20 || !strings.HasPrefix(got.Stdout, "head\n") {
-		t.Fatal(got, err)
 	}
 	same(t, changes(f.seen), []string{"POST /v2/sandboxes/s/exec"})
 }

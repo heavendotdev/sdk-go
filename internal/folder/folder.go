@@ -10,7 +10,6 @@ package folder
 import (
 	"archive/tar"
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"crypto/rand"
 	"errors"
@@ -27,6 +26,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -122,6 +122,12 @@ type packer struct {
 	tar    *tar.Writer
 	report *Report
 	name   string // of a file by itself
+	buf    []byte // reused across files
+}
+
+func (p *packer) buffer(size int) []byte {
+	p.buf = slices.Grow(p.buf[:0], size)[:size]
+	return p.buf
 }
 
 func (p *packer) header(name string, kind byte, st fs.FileInfo) *tar.Header {
@@ -241,7 +247,6 @@ func (p *packer) file(child string, f *os.File, st fs.FileInfo) error {
 		st = now
 		return unchanged, nil
 	}
-	var body io.Reader = f
 	unchanged := true
 	if st.Size() <= smallFile {
 		var data []byte
@@ -249,7 +254,10 @@ func (p *packer) file(child string, f *os.File, st fs.FileInfo) error {
 			if err := settle(); err != nil {
 				return err
 			}
-			data = make([]byte, st.Size()+1)
+			if st.Size() > smallFile {
+				break // it grew while settling, so stream it below
+			}
+			data = p.buffer(int(st.Size()) + 1)
 			n, err := f.ReadAt(data, 0)
 			if err != nil && err != io.EOF {
 				return err
@@ -264,13 +272,12 @@ func (p *packer) file(child string, f *os.File, st fs.FileInfo) error {
 			unchanged = false
 		}
 		if st.Size() <= smallFile {
-			body = bytes.NewReader(data)
 			h := p.header(child, tar.TypeReg, st)
 			h.Size = int64(len(data))
 			if err := p.tar.WriteHeader(h); err != nil {
 				return err
 			}
-			if _, err := io.Copy(p.tar, body); err != nil {
+			if _, err := p.tar.Write(data); err != nil {
 				return err
 			}
 			p.done(child, unchanged)
@@ -285,7 +292,7 @@ func (p *packer) file(child string, f *os.File, st fs.FileInfo) error {
 	if err := p.tar.WriteHeader(h); err != nil {
 		return err
 	}
-	if n, err := io.Copy(p.tar, io.LimitReader(f, h.Size)); err != nil {
+	if n, err := io.CopyBuffer(p.tar, io.LimitReader(f, h.Size), p.buffer(32<<10)); err != nil {
 		return err
 	} else if n != h.Size {
 		return &Error{ReasonShrunk, child}
@@ -449,13 +456,15 @@ func entry(h *tar.Header, child string, first bool, kinds map[string]byte) error
 }
 
 // places has the names that a copy has written, by what they have in common.
-// macOS and Windows give README and readme one place, and macOS both ways to
-// write an accent.
+// macOS and Windows give README and readme one place, and macOS also straße and
+// strasse, and both ways to write an accent.
 type places map[string][]string
 
 // taken reports whether an earlier name of the stream has the place of child.
 func (p places) taken(root *os.Root, child string) bool {
-	key := strings.ToLower(strings.ToUpper(norm.NFC.String(child)))
+	// Alike is wide, since the disk decides. Folding makes ß and ss one, and
+	// needs capitals first because it leaves out small Cherokee letters.
+	key := cases.Fold().String(strings.ToUpper(norm.NFD.String(child)))
 	for _, earlier := range p[key] {
 		a, err1 := root.Lstat(earlier)
 		b, err2 := root.Lstat(child)
@@ -488,6 +497,7 @@ func Unpack(r io.Reader, target string) (Report, error) {
 	if err := os.MkdirAll(parent, 0755); err != nil {
 		return report, err
 	}
+	buf := make([]byte, 32<<10)
 	if h.Typeflag == tar.TypeReg {
 		// The name can be a link to the file, as for any other program.
 		if real, err := filepath.EvalSymlinks(target); err == nil {
@@ -499,7 +509,7 @@ func Unpack(r io.Reader, target string) (Report, error) {
 		}
 		defer root.Close()
 		report.Files++
-		return report, writeFile(root, filepath.Base(target), h, t)
+		return report, writeFile(root, filepath.Base(target), h, t, buf)
 	}
 	_, missing := os.Stat(target)
 	if missing != nil {
@@ -560,7 +570,7 @@ func Unpack(r io.Reader, target string) (Report, error) {
 			err = makeFolder(root, child)
 		default:
 			report.Files++
-			err = writeFile(root, child, h, t)
+			err = writeFile(root, child, h, t, buf)
 		}
 		if err != nil {
 			return report, err
@@ -612,13 +622,14 @@ func makeFolder(root *os.Root, child string) error {
 	return root.Mkdir(child, 0700)
 }
 
-func writeFile(root *os.Root, child string, h *tar.Header, r io.Reader) error {
+func writeFile(root *os.Root, child string, h *tar.Header, r io.Reader, buf []byte) error {
 	tmp := path.Join(path.Dir(child), temporary())
 	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(f, r)
+	// Hide File.ReadFrom so CopyBuffer uses the same buffer for every file.
+	_, err = io.CopyBuffer(struct{ io.Writer }{f}, r, buf)
 	err = errors.Join(err, f.Chmod(h.FileInfo().Mode().Perm()), f.Close())
 	if err == nil {
 		err = root.Chtimes(tmp, h.ModTime, h.ModTime)

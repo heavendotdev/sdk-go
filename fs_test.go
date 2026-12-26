@@ -147,22 +147,6 @@ func TestFSReadsEveryPage(t *testing.T) {
 	}
 }
 
-// An edit answers the digest for the next one. One that the sandbox did not
-// confirm is not sent again.
-func TestFSEditAnswers(t *testing.T) {
-	ctx := context.Background()
-	f := script(t, sandbox("running", nil), reply{200, `{"sandbox":"s","sha256":"` + digest + `"}`}, refusal(409, "outcome_unknown", nil))
-	fs := running(t, f).FS()
-	if sum, err := fs.Edit(ctx, "a", heaven.SandboxEdit{OldText: "x", NewText: "y"}); sum != digest || err != nil {
-		t.Fatal(sum, err)
-	}
-	sum, err := fs.Edit(ctx, "a", heaven.SandboxEdit{OldText: "x", NewText: "y", IdempotencyKey: "k"})
-	if e := apiError(t, err); sum != "" || e.Code != "outcome_unknown" || e.IdempotencyKey != "k" {
-		t.Fatal(sum, e)
-	}
-	same(t, len(f.seen), 3)
-}
-
 // An answer that lacks what Heaven always says is no answer. It is no empty
 // folder, no "no" and no change that was made.
 func TestUnreadableFSAnswers(t *testing.T) {

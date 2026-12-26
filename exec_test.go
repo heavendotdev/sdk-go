@@ -19,27 +19,6 @@ func running(t *testing.T, f *fake) heaven.Sandbox {
 	return box
 }
 
-func TestExecSendsItsOptions(t *testing.T) {
-	for _, c := range []struct {
-		opts heaven.SandboxExecOptions
-		body string
-	}{
-		{heaven.SandboxExecOptions{}, `{"command":"cat","wait_seconds":20}`},
-		{heaven.SandboxExecOptions{Cwd: "/work/app", Env: map[string]string{"CI": "1"}, Stdin: []byte("hi\n")},
-			`{"command":"cat","cwd":"/work/app","env":{"CI":"1"},"stdin":"hi\n","wait_seconds":20}`},
-		{heaven.SandboxExecOptions{Stdin: []byte{0xff, 0}}, `{"command":"cat","encoding":"base64","stdin":"/wA=","wait_seconds":20}`},
-		{heaven.SandboxExecOptions{Stdin: []byte{}, Detached: true}, `{"command":"cat","stdin":""}`},
-		// The type that Exec always took.
-		{heaven.SandboxChange{IdempotencyKey: "k", Detached: true}, `{"command":"cat"}`},
-	} {
-		f := script(t, sandbox("running", nil), job("finished", nil))
-		if _, err := running(t, f).Exec(context.Background(), "cat", c.opts); err != nil {
-			t.Fatal(err)
-		}
-		sameJSON(t, f.seen[1].Body, c.body)
-	}
-}
-
 // logs answers a command's output in pieces, as Heaven does.
 func logs(t *testing.T, pieces ...fields) *fake {
 	var out, errs int

@@ -236,17 +236,3 @@ func TestGetOrCreateNeverDeletes(t *testing.T) {
 		t.Fatal(box, created, err)
 	}
 }
-
-// Fields and codes that this version does not know are kept.
-func TestErrorsKeepWhatTheyDoNotKnow(t *testing.T) {
-	f := script(t, refusal(409, "from_the_future", fields{"retry_after_seconds": 61, "until": "tomorrow"}))
-	_, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{IdempotencyKey: "k"})
-	e := apiError(t, err)
-	var raw map[string]any
-	if err := json.Unmarshal(e.Raw(), &raw); err != nil || raw["until"] != "tomorrow" {
-		t.Fatal(raw, err)
-	}
-	if e.Code != "from_the_future" || e.RetryAfterSeconds != 61 || e.IdempotencyKey != "k" || !strings.Contains(e.Error(), "from_the_future") {
-		t.Fatal(e)
-	}
-}

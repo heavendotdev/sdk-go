@@ -27,6 +27,7 @@ type sandboxDisk struct {
 	t       *testing.T
 	root    string
 	stream  []byte // what a pack sends instead of packing, if set
+	copied  int64  // how many files and links it says that stream has
 	streams map[string]*diskCopy
 	steps   []string
 	// on runs before each step, and may answer instead of it.
@@ -92,7 +93,7 @@ func (d *sandboxDisk) do(t heaven.SandboxTransfer, data []byte) reply {
 		c = &diskCopy{chunks: map[int64][]byte{}}
 		d.streams[t.ID] = c
 		if t.Direction == "pack" {
-			if c.buf = d.stream; c.buf == nil {
+			if c.buf, c.files = d.stream, d.copied; c.buf == nil {
 				var b bytes.Buffer
 				report, err := folder.Pack(&b, target)
 				if err != nil {
@@ -302,6 +303,85 @@ func hostile(t *testing.T, cut bool, headers ...tar.Header) []byte {
 		return b.Bytes()[:b.Len()/2]
 	}
 	return b.Bytes()
+}
+
+// What a download does about names that meet, in the cases of contract.json
+// that all SDKs share. The disk under the test says which result is right.
+func TestDownloadOfNamesThatMeet(t *testing.T) {
+	type result struct {
+		Files   int64
+		Skipped []string
+		Holds   map[string]string
+	}
+	var shared struct {
+		Folders []struct {
+			Name            string
+			Here, Sent      [][2]string
+			Alike           [2]string
+			Together, Apart result
+		}
+	}
+	raw, err := os.ReadFile("testdata/contract.json")
+	if err != nil || json.Unmarshal(raw, &shared) != nil || len(shared.Folders) == 0 {
+		t.Fatal("no shared folder cases", err)
+	}
+	for _, c := range shared.Folders {
+		t.Run(c.Name, func(t *testing.T) {
+			probe, target := t.TempDir(), t.TempDir()
+			write(t, filepath.Join(probe, c.Alike[0]), "", 0o644)
+			want := c.Apart
+			if _, err := os.Lstat(filepath.Join(probe, c.Alike[1])); err == nil {
+				want = c.Together
+			}
+			for _, e := range c.Here {
+				write(t, filepath.Join(target, e[0]), e[1], 0o644)
+			}
+			var stream bytes.Buffer
+			z := gzip.NewWriter(&stream)
+			w := tar.NewWriter(z)
+			disk := newDisk(t)
+			for _, e := range append([][2]string{{".", "/"}}, c.Sent...) {
+				h := tar.Header{Name: e[0], Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(e[1]))}
+				if link, ok := strings.CutPrefix(e[1], "-> "); ok {
+					h.Typeflag, h.Linkname, h.Size = tar.TypeSymlink, link, 0
+				} else if e[1] == "/" {
+					h.Typeflag, h.Mode, h.Size = tar.TypeDir, 0o755, 0
+				}
+				if h.Typeflag != tar.TypeDir {
+					disk.copied++
+				}
+				if err := w.WriteHeader(&h); err != nil {
+					t.Fatal(err)
+				}
+				w.Write([]byte(e[1])[:h.Size])
+			}
+			w.Close()
+			z.Close()
+			disk.stream = stream.Bytes()
+			got, err := running(t, serve(t, disk.answer)).Download(context.Background(), "app", target)
+			if err != nil || got.Files != want.Files || !slices.Equal(got.Skipped, want.Skipped) || len(got.Changed) > 0 {
+				t.Errorf("got %+v (%v), want %d files without %q", got, err, want.Files, want.Skipped)
+			}
+			for name, content := range want.Holds {
+				at := filepath.Join(target, name)
+				found, link := "", ""
+				if st, err := os.Lstat(at); err == nil && st.IsDir() {
+					found = "/"
+				} else if link, err = os.Readlink(at); err == nil {
+					found = "-> " + link
+				} else {
+					data, _ := os.ReadFile(at)
+					found = string(data)
+				}
+				if found != content {
+					t.Errorf("%s has %q, want %q", name, found, content)
+				}
+			}
+			if all := tree(t, target); len(all)-1 != len(want.Holds) {
+				t.Errorf("the folder holds %q, want %d of them", all[1:], len(want.Holds))
+			}
+		})
+	}
 }
 
 // Whatever the sandbox sends, nothing is written outside the target, and a
