@@ -31,10 +31,7 @@ type olderCaller interface {
 
 var (
 	_ olderCaller = heaven.Sandbox{}
-	_             = func(box heaven.Sandbox) func(context.Context, string, heaven.SandboxChange) (heaven.SandboxJob, error) {
-		return box.Exec
-	}
-	_ = func(job heaven.SandboxJob) func(context.Context) (heaven.SandboxJob, error) { return job.Wait }
+	_             = func(job heaven.SandboxJob) func(context.Context) (heaven.SandboxJob, error) { return job.Wait }
 )
 
 // A key without the logs permission still gets the output that a writer

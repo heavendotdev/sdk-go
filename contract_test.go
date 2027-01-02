@@ -255,7 +255,7 @@ func all[T any](pages iter.Seq2[T, error]) (list []T, err error) {
 var ownTest = []string{"input"}
 
 // The operations that this SDK does not offer.
-var notOffered = []string{"templates"}
+var notOffered = []string{"templates", "feedback"}
 
 // differs is what the SDK says in another way than an example does.
 func differs(e example) {

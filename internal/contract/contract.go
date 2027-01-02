@@ -62,6 +62,7 @@ var ProblemCodes = map[string]int{
 	"not_found":                 404,
 	"path_not_found":            404,
 	"method_not_allowed":        405,
+	"request_incomplete":        408,
 	"name_taken":                409,
 	"idempotency_key_reused":    409,
 	"wrong_state":               409,
@@ -191,7 +192,7 @@ func Read[T Answer](answer []byte) (T, error) {
 
 // Answer is what Read can read.
 type Answer interface {
-	Cost | FSChange | FSEditResult | FSEntry | FSExists | FSPage | FSStat | InputResult | Job | JobPage | JobSummary | Preview | PreviewList | Problem | Project | ProjectInfo | Reason | Sandbox | SandboxPage | Snapshot | SnapshotList | Storage | Template | TemplateList | TransferResult | UploadResult | Wallet | WithdrawResult
+	Cost | FSChange | FSEditResult | FSEntry | FSExists | FSPage | FSStat | FeedbackResult | InputResult | Job | JobPage | JobSummary | Preview | PreviewList | Problem | Project | ProjectInfo | Reason | Sandbox | SandboxPage | Snapshot | SnapshotList | Storage | Template | TemplateList | TransferResult | UploadResult | Wallet | WithdrawResult
 	check(raw []byte) error
 }
 
@@ -336,9 +337,15 @@ func SnapshotRequest(sandbox string, fields SnapshotFields) (Request, error) {
 	return Request{Operation: "snapshot", Method: "POST", Body: fields, Idempotency: "key"}.at("/v2/sandboxes/", id{"sandbox", sandbox}, "/snapshots")
 }
 
+// SnapshotsFields are the fields of SnapshotsRequest.
+type SnapshotsFields struct {
+	Limit  *int   `json:"limit,omitzero"`
+	Cursor string `json:"cursor,omitzero"`
+}
+
 // SnapshotsRequest is GET /v2/snapshots.
-func SnapshotsRequest() (Request, error) {
-	return Request{Operation: "snapshots", Method: "GET", Idempotency: "read"}.at("/v2/snapshots")
+func SnapshotsRequest(fields SnapshotsFields) (Request, error) {
+	return Request{Operation: "snapshots", Method: "GET", Query: query(map[string]any{"limit": fields.Limit, "cursor": fields.Cursor}), Idempotency: "read"}.at("/v2/snapshots")
 }
 
 // DeleteSnapshotRequest is DELETE /v2/snapshots/{snapshot}.
@@ -697,6 +704,18 @@ func JobsRequest(sandbox string, fields JobsFields) (Request, error) {
 	return Request{Operation: "jobs", Method: "GET", Query: query(map[string]any{"limit": fields.Limit, "cursor": fields.Cursor}), Idempotency: "read"}.at("/v2/sandboxes/", id{"sandbox", sandbox}, "/jobs")
 }
 
+// FeedbackFields are the fields of FeedbackRequest.
+type FeedbackFields struct {
+	Message string `json:"message"`
+	Job     string `json:"job,omitzero"`
+	Sandbox string `json:"sandbox,omitzero"`
+}
+
+// FeedbackRequest is POST /v2/feedback.
+func FeedbackRequest(fields FeedbackFields) (Request, error) {
+	return Request{Operation: "feedback", Method: "POST", Body: fields, Idempotency: "key"}.at("/v2/feedback")
+}
+
 // Cost is what Heaven answers.
 type Cost struct {
 	PerHourMicros int64 `json:"per_hour_micros"`
@@ -769,6 +788,16 @@ type FSStat struct {
 
 func (FSStat) check(raw []byte) error {
 	return whole(raw, "FSStat", "sandbox entry", "", part{"entry", FSEntry{}.check})
+}
+
+// FeedbackResult is what Heaven answers.
+type FeedbackResult struct {
+	CreatedAt time.Time `json:"created_at"`
+	Feedback  string    `json:"feedback"`
+}
+
+func (FeedbackResult) check(raw []byte) error {
+	return whole(raw, "FeedbackResult", "created_at feedback", "")
 }
 
 // InputResult is what Heaven answers.
@@ -861,12 +890,12 @@ func (PreviewList) check(raw []byte) error {
 type Problem struct {
 	// Known values: invalid_request, unauthenticated, insufficient_credit, spending_cap_reached,
 	// budget_reached, permission_missing, forbidden, not_found, path_not_found, method_not_allowed,
-	// name_taken, idempotency_key_reused, wrong_state, sandbox_busy, sandbox_outdated,
-	// snapshot_uploading, snapshot_unavailable, save_failed, memory_saved, memory_unusable,
-	// file_refused, path_exists, not_a_directory, directory_not_empty, text_not_found,
-	// text_not_unique, file_changed, outcome_unknown, size_unavailable, cannot_be_placed,
-	// domain_filter_unavailable, snapshot_lost, disk_lost, changed, too_large, too_many_requests,
-	// too_many_starts, too_many_sandboxes, unavailable
+	// request_incomplete, name_taken, idempotency_key_reused, wrong_state, sandbox_busy,
+	// sandbox_outdated, snapshot_uploading, snapshot_unavailable, save_failed, memory_saved,
+	// memory_unusable, file_refused, path_exists, not_a_directory, directory_not_empty,
+	// text_not_found, text_not_unique, file_changed, outcome_unknown, size_unavailable,
+	// cannot_be_placed, domain_filter_unavailable, snapshot_lost, disk_lost, changed, too_large,
+	// too_many_requests, too_many_starts, too_many_sandboxes, unavailable
 	Code              string `json:"code"`
 	Message           string `json:"message"`
 	Field             string `json:"field,omitzero"`
@@ -986,11 +1015,12 @@ func (Snapshot) check(raw []byte) error {
 
 // SnapshotList is what Heaven answers.
 type SnapshotList struct {
-	Snapshots []Snapshot `json:"snapshots"`
+	NextCursor *string    `json:"next_cursor"`
+	Snapshots  []Snapshot `json:"snapshots"`
 }
 
 func (SnapshotList) check(raw []byte) error {
-	return whole(raw, "SnapshotList", "snapshots", "", part{"snapshots", each(Snapshot{}.check)})
+	return whole(raw, "SnapshotList", "snapshots", "next_cursor", part{"snapshots", each(Snapshot{}.check)})
 }
 
 // Storage is what Heaven answers.

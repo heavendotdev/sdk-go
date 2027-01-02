@@ -610,13 +610,18 @@ func (c *Client) Project(ctx context.Context) (SandboxProject, error) {
 
 // ListSandboxSnapshots lists the project's snapshots.
 func (c *Client) ListSandboxSnapshots(ctx context.Context) ([]SandboxSnapshot, error) {
-	list, err := typed[contract.SnapshotList](ctx, c, request(contract.SnapshotsRequest()))
-	if err != nil || list.Snapshots == nil {
-		return nil, err
-	}
-	snapshots := make([]SandboxSnapshot, len(list.Snapshots))
-	for i, v := range list.Snapshots {
-		snapshots[i] = snapshotOf(v)
+	var snapshots []SandboxSnapshot
+	for v, err := range paged(func(cursor string) ([]contract.Snapshot, string, error) {
+		list, err := typed[contract.SnapshotList](ctx, c, request(contract.SnapshotsRequest(contract.SnapshotsFields{Cursor: cursor})))
+		if err == nil && list.Snapshots != nil && snapshots == nil {
+			snapshots = make([]SandboxSnapshot, 0, len(list.Snapshots))
+		}
+		return list.Snapshots, value(list.NextCursor), err
+	}) {
+		if err != nil {
+			return nil, err
+		}
+		snapshots = append(snapshots, snapshotOf(v))
 	}
 	return snapshots, nil
 }

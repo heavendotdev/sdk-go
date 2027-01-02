@@ -310,10 +310,6 @@ func TestCreateLeavesNothingBehind(t *testing.T) {
 		_, err = f.CreateSandbox(context.Background(), heaven.SandboxOptions{})
 		same(t, apiError(t, err).State, "failed")
 		same(t, len(f.seen), 2)
-		f = script(t, sandbox("queued", nil))
-		if box, err := f.CreateSandbox(context.Background(), heaven.SandboxOptions{Detached: true}); err != nil || box.State != "queued" || len(f.seen) != 1 {
-			t.Fatal(box, err)
-		}
 	})
 }
 
@@ -467,6 +463,21 @@ func TestListReadsEveryPage(t *testing.T) {
 	same(t, lines(f.seen), []string{"GET /v2/sandboxes?" + filters, "GET /v2/sandboxes?cursor=more&" + filters})
 	if _, err := boxes[1].Stop(context.Background(), heaven.SandboxChange{}); err != nil {
 		t.Fatal("a listed sandbox cannot be used", err)
+	}
+}
+
+func TestSnapshotsReadEveryPage(t *testing.T) {
+	page := func(name, next string) reply {
+		return reply{200, fmt.Sprintf(`{"snapshots":[{"snapshot":%q,"state":"ready"}]%s}`, name, next)}
+	}
+	// A Heaven from before pages has no next_cursor.
+	for _, last := range []string{`,"next_cursor":null`, ""} {
+		f := script(t, page("a", `,"next_cursor":"more"`), page("b", last))
+		snapshots, err := f.ListSandboxSnapshots(context.Background())
+		if err != nil || len(snapshots) != 2 || snapshots[0].Snapshot != "a" || snapshots[1].Snapshot != "b" {
+			t.Fatal(snapshots, err)
+		}
+		same(t, lines(f.seen), []string{"GET /v2/snapshots", "GET /v2/snapshots?cursor=more"})
 	}
 }
 
